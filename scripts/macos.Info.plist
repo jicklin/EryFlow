@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key><string>EryFlow</string>
+  <key>CFBundleIdentifier</key><string>com.eryflow.desktop</string>
+  <key>CFBundleName</key><string>EryFlow</string>
+  <key>CFBundleDisplayName</key><string>EryFlow</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSAudioCaptureUsageDescription</key><string>将此电脑的系统音频发送给已配对的 EryFlow 主机。</string>
+  <key>NSLocalNetworkUsageDescription</key><string>与已配对的 EryFlow 设备共享键鼠、桌面、系统音频和剪贴板。</string>
+</dict>
+</plist>

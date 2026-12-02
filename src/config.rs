@@ -1,0 +1,249 @@
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Role {
+    #[default]
+    Server,
+    Client,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Peer {
+    pub name: String,
+    pub fingerprint: String,
+    pub x: i16,
+    pub y: i16,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipPolicy {
+    pub sync: bool,
+    pub text: bool,
+    pub html: bool,
+    pub image: bool,
+    pub max_kib: usize,
+    pub apply_remote: bool,
+}
+impl Default for ClipPolicy {
+    fn default() -> Self {
+        Self {
+            sync: false,
+            text: true,
+            html: false,
+            image: false,
+            max_kib: 512,
+            apply_remote: false,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub role: Role,
+    pub name: String,
+    pub host: String,
+    pub bind: String,
+    pub data_port: u16,
+    pub input_port: u16,
+    pub server_fingerprint: String,
+    pub peers: Vec<Peer>,
+    pub mirror: bool,
+    pub share_screen: bool,
+    pub capture_display: usize,
+    pub mirror_display: usize,
+    pub audio: bool,
+    pub volume: f32,
+    pub clip: ClipPolicy,
+    pub history: bool,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            role: Role::Server,
+            name: machine_name(),
+            host: String::new(),
+            bind: "0.0.0.0".into(),
+            data_port: 24801,
+            input_port: 24800,
+            server_fingerprint: String::new(),
+            peers: vec![],
+            mirror: false,
+            share_screen: false,
+            capture_display: 1,
+            mirror_display: 1,
+            audio: false,
+            volume: 0.8,
+            clip: ClipPolicy::default(),
+            history: true,
+        }
+    }
+}
+
+impl Settings {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            valid_name(&self.name),
+            "设备名称只能包含英文字母、数字、点、下划线或连字符（1–63 字符）"
+        );
+        ensure!(
+            self.data_port >= 1024 && self.input_port >= 1024 && self.input_port != self.data_port,
+            "两项端口必须不同，且不能小于 1024"
+        );
+        ensure!(
+            (1..=8192).contains(&self.clip.max_kib),
+            "剪贴板大小限制为 1–8192 KiB"
+        );
+        ensure!(
+            self.volume.is_finite() && (0.0..=1.0).contains(&self.volume),
+            "音量必须为 0–100% "
+        );
+        match self.role {
+            Role::Server => {
+                self.bind
+                    .parse::<std::net::Ipv4Addr>()
+                    .context("监听地址必须是 IPv4 地址")?;
+                ensure!(self.peers.len() <= 12, "最多配对 12 台客户端");
+                let mut positions = HashSet::from([(0, 0)]);
+                let mut names = HashSet::from([self.name.to_ascii_lowercase()]);
+                let mut fingerprints = HashSet::new();
+                for peer in &self.peers {
+                    ensure!(
+                        valid_name(&peer.name) && names.insert(peer.name.to_ascii_lowercase()),
+                        "设备名称不合法或重复：{}",
+                        peer.name
+                    );
+                    ensure!(
+                        normalize_pin(&peer.fingerprint)
+                            .is_some_and(|pin| fingerprints.insert(pin)),
+                        "证书指纹无效或重复：{}",
+                        peer.name
+                    );
+                    ensure!(
+                        positions.insert((peer.x, peer.y)),
+                        "屏幕位置重复：{}",
+                        peer.name
+                    );
+                }
+                let mut connected = HashSet::from([(0, 0)]);
+                loop {
+                    let count = connected.len();
+                    for &(column, row) in &positions {
+                        if connected.iter().any(|&(x, y): &(i16, i16)| {
+                            u32::from(x.abs_diff(column)) + u32::from(y.abs_diff(row)) == 1
+                        }) {
+                            connected.insert((column, row));
+                        }
+                    }
+                    if connected.len() == count {
+                        break;
+                    }
+                }
+                ensure!(
+                    connected == positions,
+                    "每台设备必须通过相邻屏幕连接到主机（0,0）"
+                );
+            }
+            Role::Client => {
+                ensure!(valid_name(&self.host), "请输入主机 IPv4 地址或主机名");
+                ensure!(
+                    normalize_pin(&self.server_fingerprint).is_some(),
+                    "请输入主机的 SHA-256 指纹"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn next_position(&self) -> (i16, i16) {
+        let occupied: HashSet<_> = self
+            .peers
+            .iter()
+            .map(|peer| (peer.x, peer.y))
+            .chain([(0, 0)])
+            .collect();
+        [(0, 0)]
+            .into_iter()
+            .chain(self.peers.iter().map(|peer| (peer.x, peer.y)))
+            .find_map(|(column, row)| {
+                [(1, 0), (-1, 0), (0, -1), (0, 1)]
+                    .into_iter()
+                    .find_map(|(dx, dy)| {
+                        let candidate = (column.checked_add(dx)?, row.checked_add(dy)?);
+                        (!occupied.contains(&candidate)).then_some(candidate)
+                    })
+            })
+            .unwrap_or((1, 0))
+    }
+}
+
+pub fn normalize_pin(value: &str) -> Option<String> {
+    let value: String = value
+        .chars()
+        .filter(|character| !character.is_ascii_whitespace() && *character != ':')
+        .collect();
+    (value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| value.to_ascii_lowercase())
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn machine_name() -> String {
+    let name = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_default();
+    if valid_name(&name) {
+        name
+    } else {
+        "EryFlow".into()
+    }
+}
+
+pub fn data_dir() -> Result<PathBuf> {
+    if let Some(value) = std::env::var_os("ERYFLOW_DATA_DIR") {
+        return Ok(value.into());
+    }
+    Ok(directories::ProjectDirs::from("com", "EryFlow", "EryFlow")
+        .context("无法获取应用数据目录")?
+        .data_local_dir()
+        .to_owned())
+}
+
+pub fn load<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).with_context(|| format!("无法读取 {}", path.display()))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    let directory = path.parent().context("文件没有父目录")?;
+    fs::create_dir_all(directory)?;
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(data)?;
+    file.persist(path)?;
+    Ok(())
+}
+
+pub fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    atomic_write(path, &serde_json::to_vec(value)?)
+}
