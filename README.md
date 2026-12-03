@@ -28,6 +28,8 @@ EryFlow 让 Windows 10/11 和 macOS 13+ 电脑共用一套键鼠：在一台电�
 
 ## 快速上手
 
+Apple Silicon（M 系列）Mac 用户可下载 1.0 安装包，解压后将 `EryFlow.app` 拖入「应用程序」。[下载 macOS arm64 版](https://github.com/jicklin/EryFlow/releases/download/1.0/EryFlow-macos-arm64.zip)
+
 **推荐：客户端申请，主机接受。** 两端升级后，先在主机点「启动连接」，不用预先添加客户端。客户端在雷达选择主机，核对主机指纹后点「已核对，请求主机配对」。如果不能自动发现，可在客户端设置主机 IP、端口和指纹，再到「设备与布局」点「向主机请求配对」。主机会显示申请电脑的名称和指纹；与申请方核对后，90 秒内点「已核对，接受配对」。主机会保存设备并分配相邻位置，客户端随后自动启动连接。拒绝或超时不会添加设备。主机接纳新设备时键鼠会短暂重连，数据通道不需重启。旧版和手动添加设备的方式仍可用。
 
 macOS 顶部菜单栏的双屏光标图标提供「显示主窗口」和「退出 EryFlow」。
@@ -68,6 +70,27 @@ Windows 可直接运行 `EryFlow-windows-x64-setup.exe` 安装到当前用户，
 发送时可点击「选择文件」打开系统文件选择器，也可拖入或粘贴路径，更换或移除选择不会自动发送。接收时可点击「选择目录」临时更换位置。传输历史保留最近 100 条，可按发送或接收筛选；断开连接或重启后仍可查看。历史只保存文件名、对端、方向、大小、时间和结果；清空历史不删除实际文件。
 
 接收端可在「设置 → 文件接收」填写已有文件夹的绝对路径，再点「保存设置」。留空使用系统下载目录。这个设置仅对本机生效，重启后保留；接收时改动「本次保存目录」只影响当前文件。
+
+## macOS 键鼠权限重新授权
+
+如果客户端日志显示 `connected to server`，随后出现 `failed to create quartz event tap` 和 `process is not trusted anymore, quitting`，请在这台 Mac 上重新授权「辅助功能」。即使旧条目的开关已开启，也可以按以下步骤为当前安装的副本重新授权。
+
+1. 点击 macOS 顶部菜单栏的 EryFlow 图标，选择「退出 EryFlow」。
+2. 打开「系统设置 → 隐私与安全性 → 辅助功能」。如果列表中有 `deskflow-core` 或 `Deskflow Core` 旧条目，选中它并点击 **−** 移除。
+3. 在终端运行以下命令，重置 EryFlow 的辅助功能记录并打开已安装的应用。
+
+   ```bash
+   tccutil reset Accessibility com.eryflow.desktop
+   open /Applications/EryFlow.app
+   ```
+
+4. 在 EryFlow 中点击「启动连接」，按系统提示授权。如果没有弹窗，在「辅助功能」列表点击 **＋**，按 **⌘⇧G**，粘贴以下完整路径并回车。选中 `deskflow-core`，点击「打开」，再开启它的开关。
+
+   ```text
+   /Applications/EryFlow.app/Contents/Helpers/InputEngine.app/Contents/MacOS/deskflow-core
+   ```
+
+5. 从菜单栏退出 EryFlow，再从「应用程序」打开并重新连接。从主机将鼠标移入客户端，确认光标可以持续移动。
 
 ## 从源码打包
 
