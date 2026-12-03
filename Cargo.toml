@@ -48,3 +48,7 @@ osx_minimum_system_version = "13.0"
 [profile.release]
 lto = "thin"
 strip = true
+
+[profile.release.build-override]
+# macOS dyld can reject stripped proc-macro libraries during compilation.
+strip = false
