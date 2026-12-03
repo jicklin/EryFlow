@@ -1,6 +1,9 @@
 pub fn window() -> eframe::egui::IconData {
-    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icons/window.png"))
-        .expect("embedded EryFlow window icon")
+    #[cfg(target_os = "macos")]
+    let bytes: &[u8] = include_bytes!("../assets/icons/dock.png");
+    #[cfg(not(target_os = "macos"))]
+    let bytes: &[u8] = include_bytes!("../assets/icons/window.png");
+    eframe::icon_data::from_png_bytes(bytes).expect("embedded EryFlow window icon")
 }
 
 #[cfg(any(windows, target_os = "macos"))]

@@ -7,6 +7,8 @@ const render = (source, size) => sharp(source, { density: 512 }).resize(size, si
 async function main() {
   const artwork = fs.readFileSync(path.join(directory, 'eryflow.svg'));
   const status = fs.readFileSync(path.join(directory, 'status.svg'), 'utf8');
+  await exportDock(artwork);
+  if (process.argv.includes('--macos-only')) return;
   const sizes = [16, 32, 48, 64, 128, 256];
   const layers = await Promise.all(sizes.map(size => render(size < 48 ? Buffer.from(status.replaceAll('#141d2c', '#74edda')) : artwork, size).png().toBuffer()));
   const header = Buffer.alloc(6 + layers.length * 16);
@@ -24,9 +26,14 @@ async function main() {
   fs.writeFileSync(path.join(directory, 'tray.png'), layers[sizes.indexOf(32)]);
   await render(Buffer.from(status), 32).png().toFile(path.join(directory, 'template.png'));
   await render(artwork, 512).png().toFile(path.join(directory, 'EryFlow.png'));
+}
+
+async function exportDock(artwork) {
   const chunks = [];
   for (const [kind,size] of [['icp4',16],['icp5',32],['icp6',64],['ic07',128],['ic08',256],['ic09',512],['ic10',1024]]) {
-    const data = size <= 32 ? layers[sizes.indexOf(size)] : await render(artwork,size).png().toBuffer();
+    const inset = Math.round(size * 0.085);
+    const data = await render(artwork, size - 2 * inset).extend({top: inset, bottom: inset, left: inset, right: inset, background: '#00000000'}).png().toBuffer();
+    if (size === 512) fs.writeFileSync(path.join(directory, 'dock.png'), data);
     const prefix = Buffer.alloc(8); prefix.write(kind); prefix.writeUInt32BE(8 + data.length,4); chunks.push(prefix,data);
   }
   const prefix = Buffer.alloc(8); prefix.write('icns'); prefix.writeUInt32BE(8 + chunks.reduce((total,chunk) => total + chunk.length,0),4);

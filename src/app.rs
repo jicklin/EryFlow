@@ -30,6 +30,12 @@ const MUTED: Color32 = Color32::from_rgb(164, 181, 202);
 const ACCENT: Color32 = Color32::from_rgb(110, 234, 221);
 const ACCENT_FILL: Color32 = Color32::from_rgb(14, 106, 114);
 
+#[cfg(any(windows, target_os = "macos"))]
+unsafe extern "C" {
+    fn ery_locator_start() -> std::ffi::c_int;
+    fn ery_locator_stop();
+}
+
 pub fn run() -> Result<()> {
     let directory = config::data_dir()?;
     fs::create_dir_all(&directory)?;
@@ -272,6 +278,7 @@ impl App {
             Err(error) => app.report(format!("无法读取文件传输历史：{error:#}")),
         }
         app.configure_discovery();
+        app.configure_locator();
         match Worker::start() {
             Ok(desktop) => app.desktop = Some(desktop),
             Err(error) => app.report(format!("无法打开系统剪贴板：{error:#}")),
@@ -357,12 +364,24 @@ impl App {
     fn save(&mut self) -> Result<()> {
         self.configure_shortcut()?;
         config::save(&self.directory.join("settings.json"), &self.settings)?;
+        self.configure_locator();
         self.applied_history_limit = self.settings.history_limit;
         if self.history.trim(self.applied_history_limit) {
             self.flush_history();
         }
         self.configure_discovery();
         Ok(())
+    }
+
+    fn configure_locator(&mut self) {
+        #[cfg(any(windows, target_os = "macos"))]
+        if self.settings.locate_pointer {
+            if unsafe { ery_locator_start() } == 0 {
+                self.report("未能启用双击 Ctrl 找鼠标，请检查系统权限并重启 EryFlow。");
+            }
+        } else {
+            unsafe { ery_locator_stop() };
+        }
     }
 
     fn configure_shortcut(&mut self) -> Result<()> {
@@ -1050,37 +1069,107 @@ impl App {
         }
     }
 
-    fn nearby_devices(&mut self, ui: &mut egui::Ui) {
+    fn nearby_devices(&mut self, ui: &mut egui::Ui, drop_position: Option<egui::Pos2>) {
         ui.group(|ui| {
-            ui.strong("附近的 EryFlow 设备");
-            let Some(discovery) = &self.discovery else {
-                ui.weak("自动发现未启用或不可用，可在设置中启用或手动配对。");
-                return;
-            };
+            ui.strong("设备雷达");
+            let mut nodes = Vec::new();
+            let mut online_pins = BTreeSet::new();
+            if let Some(active) = &self.active {
+                for name in active.network.file_targets() {
+                    let host =
+                        active.settings.role == Role::Client && self.connected.contains(&name);
+                    let pin = if host {
+                        config::normalize_pin(&active.settings.server_fingerprint)
+                    } else {
+                        active
+                            .settings
+                            .peers
+                            .iter()
+                            .find(|peer| active.settings.role == Role::Server && peer.name == name)
+                            .and_then(|peer| config::normalize_pin(&peer.fingerprint))
+                    };
+                    online_pins.extend(pin);
+                    nodes.push(RadarNode {
+                        key: format!("online:{name}"),
+                        name,
+                        online: true,
+                        host,
+                    });
+                }
+            }
+            if let Some(discovery) = &self.discovery {
+                for (key, device) in &discovery.devices {
+                    if !online_pins.contains(&device.pin) {
+                        nodes.push(RadarNode {
+                            key: key.clone(),
+                            name: device.name.clone(),
+                            online: false,
+                            host: device.role == Role::Server,
+                        });
+                    }
+                }
+            }
             if self
                 .radar_selection
                 .as_ref()
-                .is_some_and(|key| !discovery.devices.contains_key(key))
+                .is_some_and(|key| !nodes.iter().any(|node| &node.key == key))
             {
                 self.radar_selection = None;
                 self.review_device = None;
             }
             let old_selection = self.radar_selection.clone();
-            discovery_radar(ui, &discovery.devices, &mut self.radar_selection);
-            if !discovery.devices.is_empty() {
+            let hover_target =
+                discovery_radar(ui, &nodes, &mut self.radar_selection, drop_position);
+            let files = ui.input(|input| input.raw.dropped_files.clone());
+            if !files.is_empty() {
+                let [file] = files.as_slice() else {
+                    self.report("一次只能投递一个文件，请重新拖入。");
+                    return;
+                };
+                let Some(path) = file.path.as_ref().filter(|path| path.is_file()) else {
+                    self.report("请从文件管理器拖入一个普通文件，不支持文件夹。");
+                    return;
+                };
+                if !nodes.iter().any(|node| node.online) {
+                    self.report("没有在线接收电脑。仅在附近发现的设备需要先配对并连接。");
+                    return;
+                }
+                if self
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.network.files.view().active)
+                {
+                    self.report("正在处理其他文件，请在传输结束后再投递。");
+                    return;
+                }
+                self.file_source = path.display().to_string();
+                self.file_target = hover_target.unwrap_or_default();
+                if self.file_target.is_empty() {
+                    self.report("已选中文件，未命中在线设备。请选择接收电脑，再点「请求发送」。");
+                } else {
+                    self.report(format!(
+                        "已选中接收电脑 {}，请核对文件后点「请求发送」。",
+                        self.file_target
+                    ));
+                }
+                self.page = Page::Files;
+                ui.ctx().request_repaint();
+                return;
+            }
+            if !nodes.is_empty() {
                 egui::ComboBox::from_label("设备列表")
                     .selected_text(
                         self.radar_selection
                             .as_ref()
-                            .and_then(|key| discovery.devices.get(key))
-                            .map_or("点击光点或选择设备", |device| device.name.as_str()),
+                            .and_then(|key| nodes.iter().find(|node| &node.key == key))
+                            .map_or("点击光点或选择设备", |node| node.name.as_str()),
                     )
                     .show_ui(ui, |ui| {
-                        for (key, device) in &discovery.devices {
+                        for node in &nodes {
                             ui.selectable_value(
                                 &mut self.radar_selection,
-                                Some(key.clone()),
-                                format!("{} · {}", device.name, device.addresses[0]),
+                                Some(node.key.clone()),
+                                node.label(),
                             );
                         }
                     });
@@ -1088,13 +1177,28 @@ impl App {
             if self.radar_selection != old_selection {
                 self.review_device = None;
             }
-            if discovery.devices.is_empty() {
-                ui.weak("正在查找同一局域网内的设备… 也可以手动配对。");
+            if nodes.is_empty() {
+                ui.weak(if self.discovery.is_some() {
+                    "暂无在线设备，正在查找附近设备。跨网段请先按主机地址配对并连接。"
+                } else {
+                    "附近发现未启用或不可用。已配对设备建立数据连接后仍会出现在这里。"
+                });
+            }
+            if let Some(node) = nodes
+                .iter()
+                .find(|node| node.online && self.radar_selection.as_ref() == Some(&node.key))
+            {
+                ui.label(node.label());
+                ui.weak("可把一个文件拖到在线光点，或点下方按钮，再核对目标并请求发送。");
+                if ui.button(format!("向 {} 发送文件…", node.name)).clicked() {
+                    self.file_target.clone_from(&node.name);
+                    self.page = Page::Files;
+                }
             }
             if let Some(device) = self
                 .radar_selection
                 .as_ref()
-                .and_then(|key| discovery.devices.get(key))
+                .and_then(|key| self.discovery.as_ref()?.devices.get(key))
             {
                 let is_server = device.role == Role::Server;
                 ui.label(format!(
@@ -1327,7 +1431,7 @@ impl App {
         }
     }
 
-    fn devices(&mut self, ui: &mut egui::Ui) {
+    fn devices(&mut self, ui: &mut egui::Ui, drop_position: Option<egui::Pos2>) {
         heading(
             ui,
             "设备与布局",
@@ -1336,11 +1440,11 @@ impl App {
         if ui.available_width() >= 760.0 {
             ui.columns(2, |columns| {
                 self.local_pairing(&mut columns[0]);
-                self.nearby_devices(&mut columns[1]);
+                self.nearby_devices(&mut columns[1], drop_position);
             });
         } else {
             self.local_pairing(ui);
-            self.nearby_devices(ui);
+            self.nearby_devices(ui, drop_position);
         }
         ui.add_space(10.0);
         if self.settings.role == Role::Client {
@@ -1599,6 +1703,8 @@ impl App {
         ui.add_enabled_ui(self.active.is_none(), |ui| {
             ui.group(|ui| {
                 ui.strong("连接模式");
+                #[cfg(any(windows, target_os = "macos"))]
+                ui.checkbox(&mut self.settings.locate_pointer, "双击 Ctrl 找鼠标");
                 ui.checkbox(
                     &mut self.settings.discovery,
                     "局域网自动发现（公布本机并查找附近设备）",
@@ -2093,6 +2199,10 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         #[cfg(any(windows, target_os = "macos"))]
+        unsafe {
+            ery_locator_stop()
+        };
+        #[cfg(any(windows, target_os = "macos"))]
         drop(self.tray.take());
         self.stop();
         self.finish_history_save();
@@ -2104,8 +2214,8 @@ impl Drop for App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &Gui, _: &mut eframe::Frame) {
-        #[cfg(windows)]
+    fn update(&mut self, ctx: &Gui, frame: &mut eframe::Frame) {
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(tray) = &self.tray {
             tray.handle_close(ctx);
         }
@@ -2235,7 +2345,7 @@ impl eframe::App for App {
                     .id_salt(("page-content", self.page))
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.page {
-                        Page::Devices => self.devices(ui),
+                        Page::Devices => self.devices(ui, file_drag_position(ctx, frame)),
                         Page::Files => self.files_page(ui),
                         Page::Settings => self.settings_page(ui),
                         Page::Clipboard => self.clipboard_page(ui),
@@ -2262,15 +2372,64 @@ impl eframe::App for App {
     }
 }
 
+struct RadarNode {
+    key: String,
+    name: String,
+    online: bool,
+    host: bool,
+}
+
+impl RadarNode {
+    fn label(&self) -> String {
+        format!(
+            "{} · {}",
+            self.name,
+            if self.online {
+                "在线 · 可投递"
+            } else {
+                "附近发现"
+            }
+        )
+    }
+}
+
+fn file_drag_position(ctx: &Gui, _frame: &eframe::Frame) -> Option<egui::Pos2> {
+    if !ctx
+        .input(|input| !input.raw.hovered_files.is_empty() || !input.raw.dropped_files.is_empty())
+    {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::{
+            Foundation::POINT, Graphics::Gdi::ScreenToClient, UI::WindowsAndMessaging::GetCursorPos,
+        };
+        let RawWindowHandle::Win32(handle) = _frame.window_handle().ok()?.as_raw() else {
+            return None;
+        };
+        let mut point = POINT::default();
+        if unsafe {
+            GetCursorPos(&mut point) != 0 && ScreenToClient(handle.hwnd.get() as _, &mut point) != 0
+        } {
+            return Some(pos2(point.x as f32, point.y as f32) / ctx.pixels_per_point());
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    ctx.pointer_hover_pos()
+}
+
 fn discovery_radar(
     ui: &mut egui::Ui,
-    devices: &std::collections::BTreeMap<String, crate::discovery::Device>,
+    devices: &[RadarNode],
     selection: &mut Option<String>,
-) {
+    drop_position: Option<egui::Pos2>,
+) -> Option<String> {
     use std::f32::consts::TAU;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 206.0), egui::Sense::hover());
     if !ui.is_rect_visible(rect) {
-        return;
+        return None;
     }
     let painter = ui.painter_at(rect);
     let center = rect.center();
@@ -2316,15 +2475,37 @@ fn discovery_radar(
     painter.text(
         rect.left_top() + vec2(10.0, 8.0),
         egui::Align2::LEFT_TOP,
-        format!("扫描中 · {} 台", devices.len()),
+        format!(
+            "在线 {} 台 · 附近发现 {} 台",
+            devices.iter().filter(|node| node.online).count(),
+            devices.iter().filter(|node| !node.online).count()
+        ),
         egui::FontId::proportional(12.0),
         MUTED,
     );
-    for (index, (key, device)) in devices.iter().enumerate() {
+    let node_point = |index: usize| {
         let angle = index as f32 * 2.39996 - 0.8;
-        let point = center + Vec2::angled(angle) * radius * (0.52 + (index % 3) as f32 * 0.16);
-        let color = if device.role == Role::Server {
+        center + Vec2::angled(angle) * radius * (0.52 + (index % 3) as f32 * 0.16)
+    };
+    let target = drop_position
+        .filter(|pos| rect.intersect(ui.clip_rect()).contains(*pos))
+        .and_then(|pos| {
+            devices
+                .iter()
+                .enumerate()
+                .map(|(index, node)| (node, pos.distance(node_point(index))))
+                .filter(|(_, distance)| *distance <= 23.0)
+                .min_by(|left, right| left.1.total_cmp(&right.1))
+                .and_then(|(node, _)| node.online.then_some(node))
+        });
+    for (index, device) in devices.iter().enumerate() {
+        let key = &device.key;
+        let angle = index as f32 * 2.39996 - 0.8;
+        let point = node_point(index);
+        let color = if device.online {
             ACCENT
+        } else if device.host {
+            Color32::from_rgb(191, 169, 245)
         } else {
             Color32::from_rgb(122, 185, 255)
         };
@@ -2334,7 +2515,17 @@ fn discovery_radar(
                 ui.id().with(("radar-node", key)),
                 egui::Sense::click(),
             )
-            .on_hover_text(&device.name);
+            .on_hover_text(device.label());
+        if target.is_some_and(|node| &node.key == key) {
+            painter.circle_stroke(point, 19.0, (2.0, ACCENT));
+            painter.text(
+                rect.center_bottom() - vec2(0.0, 5.0),
+                egui::Align2::CENTER_BOTTOM,
+                format!("松开以选择 {}", device.name),
+                egui::FontId::proportional(14.0),
+                TEXT,
+            );
+        }
         if response.clicked() {
             *selection = Some(key.clone());
         }
@@ -2347,6 +2538,7 @@ fn discovery_radar(
         }
     }
     ui.ctx().request_repaint_after(Duration::from_millis(50));
+    target.map(|node| node.name.clone())
 }
 
 fn lan_addresses() -> std::io::Result<Vec<(String, std::net::Ipv4Addr)>> {

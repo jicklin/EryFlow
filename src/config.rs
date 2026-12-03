@@ -74,6 +74,7 @@ pub struct Settings {
     pub history: bool,
     pub history_limit: usize,
     pub clipboard_shortcut: String,
+    pub locate_pointer: bool,
     pub receive_folder: String,
 }
 impl Default for Settings {
@@ -100,6 +101,7 @@ impl Default for Settings {
             history: true,
             history_limit: 150,
             clipboard_shortcut: "Ctrl+Shift+V".into(),
+            locate_pointer: true,
             receive_folder: String::new(),
         }
     }
