@@ -32,6 +32,7 @@ pub struct ClipPolicy {
     pub image: bool,
     pub max_kib: usize,
     pub apply_remote: bool,
+    pub files: bool,
 }
 impl Default for ClipPolicy {
     fn default() -> Self {
@@ -42,6 +43,7 @@ impl Default for ClipPolicy {
             image: false,
             max_kib: 512,
             apply_remote: false,
+            files: false,
         }
     }
 }

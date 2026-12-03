@@ -1,6 +1,6 @@
 use crate::{
     audio,
-    clipboard::{self, Desktop, History},
+    clipboard::{self, History, Outcome, Worker},
     config::{self, Peer, Role, Settings},
     deskflow::{self, Engine},
     identity::Identity,
@@ -95,6 +95,7 @@ enum Page {
 }
 
 struct Active {
+    clipboard_session: Arc<()>,
     settings: Settings,
     network: Network,
     engine: Engine,
@@ -110,7 +111,9 @@ struct App {
     settings: Settings,
     identity: Identity,
     history: History,
-    desktop: Option<Desktop>,
+    desktop: Option<Worker>,
+    pending_poll: Option<(bool, Option<std::sync::Weak<()>>)>,
+    history_save: Option<std::thread::JoinHandle<Result<()>>>,
     active: Option<Active>,
     page: Page,
     connected: BTreeSet<String>,
@@ -156,6 +159,8 @@ impl App {
             identity,
             history,
             desktop: None,
+            pending_poll: None,
+            history_save: None,
             active: None,
             page: Page::Devices,
             connected: Default::default(),
@@ -178,7 +183,7 @@ impl App {
             selected: 0,
             clear_history: false,
         };
-        match Desktop::open() {
+        match Worker::start() {
             Ok(desktop) => app.desktop = Some(desktop),
             Err(error) => app.report(format!("无法打开系统剪贴板：{error:#}")),
         }
@@ -241,6 +246,7 @@ impl App {
             .get(settings.mirror_display.saturating_sub(1))
             .map(|display| display.bounds);
         self.active = Some(Active {
+            clipboard_session: Arc::new(()),
             settings,
             network,
             engine,
@@ -367,36 +373,71 @@ impl App {
                         self.history.record(origin, clip.clone());
                         self.history_dirty = Some(Instant::now());
                     }
-                    if self
-                        .active
-                        .as_ref()
-                        .is_some_and(|active| active.settings.clip.apply_remote)
+                    if let Some(active) = &self.active
+                        && active.settings.clip.apply_remote
                         && let Some(desktop) = &mut self.desktop
-                        && let Err(error) = desktop.copy(&clip)
+                        && let Err(error) =
+                            desktop.copy(clip, Some(Arc::downgrade(&active.clipboard_session)))
                     {
                         self.report(format!("无法写入远端剪贴板：{error:#}"));
                     }
                 }
             }
         }
-        if self.last_clip.elapsed() >= Duration::from_millis(350) {
+        while let Some(outcome) = self
+            .desktop
+            .as_ref()
+            .and_then(|worker| worker.results.try_recv().ok())
+        {
+            match outcome {
+                Outcome::Notice(message) => self.report(message),
+                Outcome::Polled(result) => {
+                    let Some((history, session)) = self.pending_poll.take() else {
+                        continue;
+                    };
+                    match result {
+                        Ok(Some(clip))
+                            if clip.kind != ClipKind::Files || self.settings.clip.files =>
+                        {
+                            if history && self.settings.history {
+                                self.history
+                                    .record(self.settings.name.clone(), clip.clone());
+                                self.history_dirty = Some(Instant::now());
+                            }
+                            if let Some(active) = &self.active
+                                && session.is_some_and(|token| token.strong_count() != 0)
+                                && clip.allowed(&self.settings.clip)
+                            {
+                                active.network.clipboard(clip);
+                            }
+                        }
+                        Err(error) => self.report(format!("未记录或同步剪贴板：{error:#}")),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if self.pending_poll.is_none() && self.last_clip.elapsed() >= Duration::from_millis(350) {
             self.last_clip = Instant::now();
             let mut policy = self.settings.clip.clone();
             policy.sync &= self.active.is_some();
-            if let Some(clip) = self
-                .desktop
-                .as_mut()
-                .and_then(|desktop| desktop.poll(&policy, self.settings.history))
+            let session = self
+                .active
+                .as_ref()
+                .filter(|_| policy.sync)
+                .map(|active| Arc::downgrade(&active.clipboard_session));
+            if let Some(worker) = &self.desktop
+                && worker.poll(policy, self.settings.history)
             {
-                if self.settings.history {
-                    self.history
-                        .record(self.settings.name.clone(), clip.clone());
-                    self.history_dirty = Some(Instant::now());
-                }
-                if let Some(active) = &self.active {
-                    active.network.clipboard(clip);
-                }
+                self.pending_poll = Some((self.settings.history, session));
             }
+        }
+        if self
+            .history_save
+            .as_ref()
+            .is_some_and(|job| job.is_finished())
+        {
+            self.finish_history_save();
         }
         if self
             .history_dirty
@@ -442,9 +483,29 @@ impl App {
     }
 
     fn flush_history(&mut self) {
+        if self.history_save.is_some() {
+            self.history_dirty = Some(Instant::now());
+            return;
+        }
         self.history_dirty = None;
-        if let Err(error) = config::save(&self.directory.join("clipboard.json"), &self.history) {
-            self.report(format!("无法保存剪贴板历史：{error:#}"));
+        let snapshot = self.history.clone();
+        let path = self.directory.join("clipboard.json");
+        match std::thread::Builder::new()
+            .name("clipboard-history".into())
+            .spawn(move || config::save(&path, &snapshot))
+        {
+            Ok(job) => self.history_save = Some(job),
+            Err(error) => self.report(format!("无法启动剪贴板保存任务：{error}")),
+        }
+    }
+
+    fn finish_history_save(&mut self) {
+        if let Some(job) = self.history_save.take() {
+            match job.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => self.report(format!("无法保存剪贴板历史：{error:#}")),
+                Err(_) => self.report("剪贴板历史保存线程异常退出"),
+            }
         }
     }
 
@@ -742,6 +803,10 @@ impl App {
             ui.group(|ui| {
                 ui.strong("剪贴板");
                 ui.checkbox(&mut self.settings.history, "记录本地与收到的剪贴板历史");
+                ui.checkbox(
+                    &mut self.settings.clip.files,
+                    "允许记录和同步文件（含视频）",
+                );
                 ui.checkbox(&mut self.settings.clip.sync, "参与局域网剪贴板同步");
                 ui.add_enabled_ui(self.settings.clip.sync, |ui| {
                     ui.horizontal(|ui| {
@@ -760,7 +825,9 @@ impl App {
                         "自动写入系统剪贴板（否则仅加入本地历史）",
                     );
                 });
-                ui.label("主机和客户端均可按类型、大小过滤；不传输文件列表。同步默认关闭。");
+                ui.label(
+                    "文件按内容复制，不含文件夹。每条文件记录最多 8 MiB，同步还受各端大小限制。",
+                );
             });
             if ui.button("保存设置").clicked() {
                 match self.save() {
@@ -800,6 +867,9 @@ impl App {
             {
                 if self.clear_history {
                     self.history.entries.clear();
+                    if let Some((history, _)) = &mut self.pending_poll {
+                        *history = false;
+                    }
                     self.flush_history();
                     self.clear_history = false;
                 } else {
@@ -811,22 +881,32 @@ impl App {
             }
         });
         let query = self.query.trim().to_lowercase();
-        let mut indices: Vec<_> = self
-            .history
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| {
-                query.is_empty()
-                    || kind(entry.clip.kind).to_lowercase().contains(&query)
-                    || entry.origin.to_lowercase().contains(&query)
-                    || (entry.clip.kind != ClipKind::Image
-                        && String::from_utf8_lossy(&entry.clip.data)
-                            .to_lowercase()
-                            .contains(&query))
-            })
-            .map(|(index, _)| index)
-            .collect();
+        let mut indices: Vec<_> =
+            self.history
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| {
+                    query.is_empty()
+                        || kind(entry.clip.kind).to_lowercase().contains(&query)
+                        || entry.origin.to_lowercase().contains(&query)
+                        || match entry.clip.kind {
+                            ClipKind::Text | ClipKind::Html => {
+                                String::from_utf8_lossy(&entry.clip.data)
+                                    .to_lowercase()
+                                    .contains(&query)
+                            }
+                            ClipKind::Files => crate::file_clip::entries(&entry.clip.data)
+                                .is_ok_and(|files| {
+                                    files
+                                        .iter()
+                                        .any(|(name, _)| name.to_lowercase().contains(&query))
+                                }),
+                            ClipKind::Image => false,
+                        }
+                })
+                .map(|(index, _)| index)
+                .collect();
         indices.sort_by_key(|index| !self.history.entries[*index].pinned);
         if indices.is_empty() {
             ui.add_space(15.0);
@@ -846,14 +926,28 @@ impl App {
         let mut remove = None;
         for (row, index) in indices.into_iter().enumerate() {
             let entry = &mut self.history.entries[index];
-            let snippet = if entry.clip.kind == ClipKind::Image {
-                "图像数据 (PNG)".into()
-            } else {
-                String::from_utf8_lossy(&entry.clip.data)
+            let snippet = match entry.clip.kind {
+                ClipKind::Image => "图像数据 (PNG)".into(),
+                ClipKind::Files => crate::file_clip::entries(&entry.clip.data)
+                    .map(|files| {
+                        let names = files
+                            .iter()
+                            .take(3)
+                            .map(|(name, _)| *name)
+                            .collect::<Vec<_>>()
+                            .join("、");
+                        format!(
+                            "{} 个文件：{}",
+                            files.len(),
+                            names.chars().take(94).collect::<String>()
+                        )
+                    })
+                    .unwrap_or_else(|_| "无效的文件记录".into()),
+                ClipKind::Text | ClipKind::Html => String::from_utf8_lossy(&entry.clip.data)
                     .split_whitespace()
                     .flat_map(|word| word.chars().chain([' ']))
                     .take(94)
-                    .collect::<String>()
+                    .collect::<String>(),
             };
             ui.group(|ui| {
                 ui.horizontal(|ui| {
@@ -895,8 +989,8 @@ impl App {
         if let Some(index) = copy
             && let Some(desktop) = &mut self.desktop
         {
-            match desktop.copy(&self.history.entries[index].clip) {
-                Ok(()) => self.report("已复制。返回目标窗口后粘贴。"),
+            match desktop.copy(self.history.entries[index].clip.clone(), None) {
+                Ok(()) => self.report("正在复制到系统剪贴板…"),
                 Err(error) => self.report(format!("复制失败：{error:#}")),
             }
         }
@@ -910,8 +1004,10 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         self.stop();
+        self.finish_history_save();
         if self.history_dirty.is_some() {
             self.flush_history();
+            self.finish_history_save();
         }
     }
 }
@@ -1061,6 +1157,7 @@ fn kind(kind: ClipKind) -> &'static str {
         ClipKind::Text => "文本",
         ClipKind::Html => "HTML",
         ClipKind::Image => "图片",
+        ClipKind::Files => "文件（含视频）",
     }
 }
 fn age(timestamp: u64) -> String {

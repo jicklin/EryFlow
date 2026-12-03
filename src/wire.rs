@@ -14,6 +14,7 @@ pub enum ClipKind {
     Text,
     Html,
     Image,
+    Files,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -29,6 +30,7 @@ impl Clip {
             && match self.kind {
                 ClipKind::Text | ClipKind::Html => std::str::from_utf8(&self.data).is_ok(),
                 ClipKind::Image => self.data.starts_with(b"\x89PNG\r\n\x1a\n"),
+                ClipKind::Files => crate::file_clip::entries(&self.data).is_ok(),
             }
     }
     pub fn allowed(&self, policy: &ClipPolicy) -> bool {
@@ -38,6 +40,7 @@ impl Clip {
                 ClipKind::Text => policy.text,
                 ClipKind::Html => policy.html,
                 ClipKind::Image => policy.image,
+                ClipKind::Files => policy.files,
             }
     }
 }

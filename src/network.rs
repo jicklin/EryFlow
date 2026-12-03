@@ -19,7 +19,7 @@ use tokio::{
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 const DEADLINE: Duration = Duration::from_secs(10);
 
 pub enum Event {

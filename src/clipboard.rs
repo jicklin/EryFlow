@@ -10,7 +10,8 @@ use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     io::Cursor,
-    sync::Arc,
+    sync::{Arc, Weak, mpsc},
+    thread,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -25,7 +26,7 @@ pub struct Entry {
     pub pinned: bool,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct History {
     pub entries: Vec<Entry>,
 }
@@ -68,10 +69,118 @@ impl History {
     }
 }
 
-pub struct Desktop {
+enum Job {
+    Poll(ClipPolicy, bool),
+    Copy(Arc<Clip>, Option<Weak<()>>),
+}
+
+pub enum Outcome {
+    Polled(Result<Option<Arc<Clip>>>),
+    Notice(String),
+}
+
+pub struct Worker {
+    jobs: Option<mpsc::SyncSender<Job>>,
+    pub results: mpsc::Receiver<Outcome>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Worker {
+    pub fn start() -> Result<Self> {
+        let (jobs, requests) = mpsc::sync_channel(4);
+        let (events, results) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("clipboard".into())
+            .spawn(move || {
+                #[cfg(target_os = "macos")]
+                let desktop = objc2::rc::autoreleasepool(|_| Desktop::open());
+                #[cfg(not(target_os = "macos"))]
+                let desktop = Desktop::open();
+                let mut desktop = match desktop {
+                    Ok(desktop) => desktop,
+                    Err(error) => {
+                        let _ =
+                            events.send(Outcome::Notice(format!("无法打开系统剪贴板：{error:#}")));
+                        return;
+                    }
+                };
+                for job in requests {
+                    let process = || match job {
+                        Job::Poll(policy, history) => {
+                            Some(Outcome::Polled(desktop.poll(&policy, history)))
+                        }
+                        Job::Copy(clip, session) => {
+                            let active = || {
+                                session
+                                    .as_ref()
+                                    .is_none_or(|token| token.strong_count() != 0)
+                            };
+                            if !active() {
+                                return None;
+                            }
+                            match desktop.copy(&clip, active) {
+                                Ok(true) if session.is_none() => {
+                                    Some(Outcome::Notice("已复制。返回目标窗口后粘贴。".into()))
+                                }
+                                Err(error) => {
+                                    Some(Outcome::Notice(format!("写入剪贴板失败：{error:#}")))
+                                }
+                                _ => None,
+                            }
+                        }
+                    };
+                    #[cfg(target_os = "macos")]
+                    let outcome = objc2::rc::autoreleasepool(|_| process());
+                    #[cfg(not(target_os = "macos"))]
+                    let outcome = process();
+                    if let Some(outcome) = outcome
+                        && events.send(outcome).is_err()
+                    {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            jobs: Some(jobs),
+            results,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn poll(&self, policy: ClipPolicy, history: bool) -> bool {
+        self.jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.try_send(Job::Poll(policy, history)).is_ok())
+    }
+
+    pub fn copy(&self, clip: Arc<Clip>, session: Option<Weak<()>>) -> Result<()> {
+        match self
+            .jobs
+            .as_ref()
+            .context("剪贴板线程已关闭")?
+            .try_send(Job::Copy(clip, session))
+        {
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Full(_)) => anyhow::bail!("剪贴板正忙，请稍后重试"),
+            Err(mpsc::TrySendError::Disconnected(_)) => anyhow::bail!("剪贴板线程已关闭"),
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.jobs.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct Desktop {
     clipboard: Clipboard,
     last: Option<[u8; 32]>,
     sequence: Option<i64>,
+    staged_files: Option<tempfile::TempDir>,
 }
 impl Desktop {
     pub fn open() -> Result<Self> {
@@ -79,35 +188,56 @@ impl Desktop {
             clipboard: Clipboard::new()?,
             last: None,
             sequence: sequence(),
+            staged_files: None,
         })
     }
 
-    pub fn poll(&mut self, sync: &ClipPolicy, keep_history: bool) -> Option<Arc<Clip>> {
+    pub fn poll(&mut self, sync: &ClipPolicy, keep_history: bool) -> Result<Option<Arc<Clip>>> {
         if !keep_history && !sync.sync {
-            return None;
+            return Ok(None);
         }
         let current = sequence();
         if current.is_some() && current == self.sequence {
-            return None;
+            return Ok(None);
         }
         if sensitive() {
             self.sequence = current;
-            return None;
+            return Ok(None);
         }
-        let clip = self.read(sync, keep_history)?;
+        let clip = if let Ok(paths) = self.clipboard.get().file_list()
+            && !paths.is_empty()
+        {
+            self.sequence = current;
+            if !sync.files {
+                return Ok(None);
+            }
+            let limit = if keep_history {
+                MAX_CLIP
+            } else {
+                sync.max_kib.saturating_mul(1024)
+            };
+            Clip {
+                kind: ClipKind::Files,
+                data: crate::file_clip::capture(&paths, limit)?,
+            }
+        } else if let Some(clip) = self.read(sync, keep_history) {
+            clip
+        } else {
+            return Ok(None);
+        };
         self.sequence = current;
         let fingerprint = digest(&clip);
         if self.last.replace(fingerprint) == Some(fingerprint) {
-            return None;
+            return Ok(None);
         }
-        Some(Arc::new(clip))
+        Ok(Some(Arc::new(clip)))
     }
 
     fn read(&mut self, sync: &ClipPolicy, keep_history: bool) -> Option<Clip> {
         let max = if keep_history {
             MAX_CLIP
         } else {
-            sync.max_kib * 1024
+            sync.max_kib.saturating_mul(1024).min(MAX_CLIP)
         };
         let allowed = |size: usize| size > 0 && size <= max;
         if (keep_history || sync.image)
@@ -160,8 +290,9 @@ impl Desktop {
         None
     }
 
-    pub fn copy(&mut self, clip: &Clip) -> Result<()> {
+    fn copy(&mut self, clip: &Clip, active: impl Fn() -> bool) -> Result<bool> {
         ensure!(clip.valid(), "剪贴板内容无效");
+        let before = sequence();
         match clip.kind {
             ClipKind::Text => self
                 .clipboard
@@ -171,16 +302,32 @@ impl Desktop {
                 .set_html(std::str::from_utf8(&clip.data)?.to_owned(), None)?,
             ClipKind::Image => {
                 let image = decode(&clip.data, ImageFormat::Png, 8192)?;
+                if !active() {
+                    return Ok(false);
+                }
+                ensure!(sequence() == before, "系统剪贴板已变化，未覆盖新内容");
                 self.clipboard.set_image(ImageData {
                     width: image.width() as usize,
                     height: image.height() as usize,
                     bytes: Cow::Owned(image.into_raw()),
                 })?;
             }
+            ClipKind::Files => {
+                let (directory, paths) = crate::file_clip::stage(&clip.data)?;
+                if !active() {
+                    return Ok(false);
+                }
+                ensure!(sequence() == before, "系统剪贴板已变化，未覆盖新内容");
+                self.clipboard.set().file_list(&paths)?;
+                self.staged_files = Some(directory);
+            }
+        }
+        if clip.kind != ClipKind::Files {
+            self.staged_files = None;
         }
         self.last = Some(digest(clip));
         self.sequence = sequence();
-        Ok(())
+        Ok(true)
     }
 }
 
