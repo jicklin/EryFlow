@@ -3,7 +3,8 @@ param(
     [ValidateSet('x64', 'arm64')][string]$Architecture = 'x64',
     [string]$EngineArchive,
     [string]$RuntimeDirectory,
-    [switch]$Offline
+    [switch]$Offline,
+    [switch]$Installer
 )
 
 $ErrorActionPreference = 'Stop'
@@ -93,6 +94,17 @@ try {
 $application = Join-Path $project "target/$target/release/eryflow.exe"
 Copy-Item -LiteralPath $application -Destination (Join-Path $package 'EryFlow.exe')
 Copy-Item -LiteralPath (Join-Path $project 'README.md'), (Join-Path $project 'THIRD_PARTY.md') -Destination $package
+if ($Installer) {
+    $compiler = @((Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source,
+        "$env:LOCALAPPDATA/Programs/Inno Setup 6/ISCC.exe",
+        "${env:ProgramFiles(x86)}/Inno Setup 6/ISCC.exe") | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+    if (!$compiler) { throw '生成安装包需要 Inno Setup 6（ISCC.exe）。' }
+    $appVersion = (& cargo pkgid --manifest-path (Join-Path $project 'Cargo.toml')).Split('@')[-1]
+    & $compiler "/DPayload=$package" "/DArch=$Architecture" "/DAppVersion=$appVersion" (Join-Path $PSScriptRoot 'windows-installer.iss')
+    if ($LASTEXITCODE -ne 0) { throw '安装包生成失败' }
+    Write-Host "已生成：$dist/EryFlow-windows-$Architecture-setup.exe"
+    return
+}
 $result = Join-Path $dist "EryFlow-windows-$Architecture.zip"
 Compress-Archive -LiteralPath $package -DestinationPath $result -Force
 Write-Host "已生成：$result"

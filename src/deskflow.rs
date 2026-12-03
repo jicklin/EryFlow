@@ -64,7 +64,27 @@ impl Engine {
         };
         let certificate = ini_path(&identity.path)?;
         let layout = ini_path(&layout_path)?;
-        atomic_write(&config_path, format!("[core]\ncomputerName={}\nport={}\ninterface={}\nprocessMode=1\n\n[client]\nremoteHost={}\n\n[server]\nexternalConfig=true\nexternalConfigFile={}\nenableClipboard=false\nwin32KeepForeground=false\n\n[security]\ntlsEnabled=true\ncheckPeerFingerprints=true\ncertificate={}\n\n[log]\nlevel=Debug\n", settings.name, settings.input_port, settings.bind, if settings.role == Role::Client { settings.host.as_str() } else { "" }, layout, certificate).as_bytes())?;
+        let mut general = format!(
+            "[core]\ncomputerName={}\nport={}\ninterface={}\nprocessMode=1\n\n[client]\nremoteHost={}\n\n[server]\nexternalConfig=true\nexternalConfigFile={}\nenableClipboard=false\nwin32KeepForeground=false\n\n[security]\ntlsEnabled=true\ncheckPeerFingerprints=true\ncertificate={}\n\n[log]\nlevel=Debug\n",
+            settings.name,
+            settings.input_port,
+            settings.bind,
+            if settings.role == Role::Client {
+                settings.host.as_str()
+            } else {
+                ""
+            },
+            layout,
+            certificate
+        );
+        if settings.role == Role::Server {
+            for name in
+                std::iter::once(&settings.name).chain(settings.peers.iter().map(|peer| &peer.name))
+            {
+                general.push_str(&format!("\n[computer_{name}]\nname={name}\n"));
+            }
+        }
+        atomic_write(&config_path, general.as_bytes())?;
         let mut command = Command::new(&executable);
         command
             .arg(mode)
@@ -153,11 +173,7 @@ pub fn layout(settings: &Settings) -> String {
             .iter()
             .map(|peer| (peer.name.as_str(), i32::from(peer.x), i32::from(peer.y))),
     );
-    let mut layout = String::from("section: screens\n");
-    for (name, _, _) in &nodes {
-        layout.push_str(&format!("    {name}:\n"));
-    }
-    layout.push_str("end\nsection: links\n");
+    let mut layout = String::from("section: links\n");
     for (name, column, row) in &nodes {
         layout.push_str(&format!("    {name}:\n"));
         for (side, dx, dy) in [

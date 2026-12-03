@@ -13,10 +13,7 @@ use eframe::egui::{
     self, Color32, Context as Gui, RichText, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
     WindowLevel, pos2, vec2,
 };
-use global_hotkey::{
-    GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
-    hotkey::{Code, HotKey, Modifiers},
-};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
 use std::{
     collections::{BTreeSet, VecDeque},
     fs::{self, File, OpenOptions},
@@ -42,9 +39,17 @@ pub fn run() -> Result<()> {
         .create(true)
         .truncate(false)
         .open(directory.join("app.lock"))?;
-    fs2::FileExt::try_lock_exclusive(&lock).context("EryFlow 已在运行")?;
+    if let Err(error) = fs2::FileExt::try_lock_exclusive(&lock) {
+        #[cfg(windows)]
+        if error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+            && crate::tray::activate_instance(&directory)?
+        {
+            return Ok(());
+        }
+        return Err(error).context("无法锁定数据目录，EryFlow 可能已在运行");
+    }
     let identity = Identity::load(&directory)?;
-    let (settings, settings_error) = match config::load(&directory.join("settings.json")) {
+    let (mut settings, settings_error) = match config::load(&directory.join("settings.json")) {
         Ok(settings) => (settings, None),
         Err(error) => (
             Settings::default(),
@@ -60,10 +65,12 @@ pub fn run() -> Result<()> {
             ),
         };
     history.entries.retain(|entry| entry.clip.valid());
-    history.trim();
+    settings.history_limit = settings.history_limit.clamp(1, config::HISTORY_LIMIT_MAX);
+    let trimmed = history.trim(settings.history_limit);
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title("EryFlow")
+            .with_icon(crate::icon::window())
             .with_inner_size([1060.0, 735.0])
             .with_min_inner_size([770.0, 560.0]),
         ..Default::default()
@@ -73,7 +80,24 @@ pub fn run() -> Result<()> {
         options,
         Box::new(move |creation| {
             configure_ui(&creation.egui_ctx);
-            let mut app = App::new(directory, lock, settings, identity, history);
+            #[cfg(windows)]
+            crate::tray::mark_instance(creation, &directory)?;
+            let mut app = App::new(
+                directory,
+                lock,
+                settings,
+                identity,
+                history,
+                &creation.egui_ctx,
+            );
+            #[cfg(any(windows, target_os = "macos"))]
+            match crate::tray::Tray::new(creation) {
+                Ok(tray) => app.tray = Some(tray),
+                Err(error) => app.report(format!("无法显示托盘图标：{error:#}")),
+            }
+            if trimmed {
+                app.history_dirty = Some(Instant::now());
+            }
             if let Some(error) = settings_error {
                 app.report(error);
             }
@@ -86,7 +110,7 @@ pub fn run() -> Result<()> {
     .map_err(|error| anyhow::anyhow!("应用无法启动：{error}"))
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Page {
     Files,
     Devices,
@@ -99,14 +123,23 @@ struct Active {
     clipboard_session: Arc<()>,
     settings: Settings,
     network: Network,
-    engine: Engine,
+    engine: Option<Engine>,
     _capture: Option<audio::Capture>,
     _screen: Option<ScreenCapture>,
-    _playback: Option<cpal::Stream>,
+    _playback: Option<audio::Playback>,
     media: Arc<Media>,
 }
 
 struct App {
+    pair_inbox: VecDeque<crate::network::PairRequest>,
+    pair_result: Option<(String, String, mpsc::Receiver<Result<()>>)>,
+    audio_outputs: Vec<String>,
+    #[cfg(any(windows, target_os = "macos"))]
+    tray: Option<crate::tray::Tray>,
+    applied_history_limit: usize,
+    file_records: Vec<crate::transfer::Record>,
+    file_filter: Option<bool>,
+    confirm_clear_files: bool,
     radar_selection: Option<String>,
     discovery: Option<crate::discovery::Discovery>,
     review_device: Option<(crate::discovery::Device, std::net::Ipv4Addr)>,
@@ -137,8 +170,9 @@ struct App {
     status_tx: mpsc::Sender<String>,
     status_rx: mpsc::Receiver<String>,
     _hotkeys: Option<GlobalHotKeyManager>,
-    clipboard_hotkey: Option<u32>,
-    focus_search: bool,
+    clipboard_hotkey: Option<HotKey>,
+    hotkey_events: mpsc::Receiver<GlobalHotKeyEvent>,
+    quick: QuickPanel,
     history_dirty: Option<Instant>,
     last_clip: Instant,
     displays: Vec<Display>,
@@ -152,6 +186,17 @@ struct Display {
     bounds: egui::Rect,
 }
 
+#[derive(Default)]
+struct QuickPanel {
+    open: bool,
+    focus: bool,
+    query: String,
+    selected: usize,
+    generation: u64,
+    copying: bool,
+    error: String,
+}
+
 impl App {
     fn new(
         directory: PathBuf,
@@ -159,9 +204,27 @@ impl App {
         settings: Settings,
         identity: Identity,
         history: History,
+        ctx: &Gui,
     ) -> Self {
+        let (hotkey_tx, hotkey_events) = mpsc::channel();
+        let wake = ctx.clone();
+        GlobalHotKeyEvent::set_event_handler(Some(move |event| {
+            let _ = hotkey_tx.send(event);
+            wake.request_repaint_of(ViewportId::ROOT);
+        }));
         let (status_tx, status_rx) = mpsc::channel();
+        let loaded_records =
+            config::load::<Vec<crate::transfer::Record>>(&directory.join("file-transfers.json"));
         let mut app = Self {
+            pair_inbox: VecDeque::new(),
+            pair_result: None,
+            audio_outputs: Vec::new(),
+            #[cfg(any(windows, target_os = "macos"))]
+            tray: None,
+            applied_history_limit: settings.history_limit,
+            file_records: Vec::new(),
+            file_filter: None,
+            confirm_clear_files: false,
             radar_selection: None,
             discovery: None,
             review_device: None,
@@ -193,13 +256,21 @@ impl App {
             status_rx,
             _hotkeys: None,
             clipboard_hotkey: None,
-            focus_search: false,
+            hotkey_events,
+            quick: QuickPanel::default(),
             history_dirty: None,
             last_clip: Instant::now(),
             displays: displays(),
             selected: 0,
             clear_history: false,
         };
+        match loaded_records {
+            Ok(mut records) => {
+                records.truncate(100);
+                app.file_records = records;
+            }
+            Err(error) => app.report(format!("无法读取文件传输历史：{error:#}")),
+        }
         app.configure_discovery();
         match Worker::start() {
             Ok(desktop) => app.desktop = Some(desktop),
@@ -207,13 +278,9 @@ impl App {
         }
         match GlobalHotKeyManager::new() {
             Ok(manager) => {
-                let shortcut = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyV);
-                match manager.register(shortcut) {
-                    Ok(()) => {
-                        app.clipboard_hotkey = Some(shortcut.id());
-                        app._hotkeys = Some(manager);
-                    }
-                    Err(error) => app.log(format!("无法注册剪贴板快捷键：{error}")),
+                app._hotkeys = Some(manager);
+                if let Err(error) = app.configure_shortcut() {
+                    app.report(format!("无法注册剪贴板快捷键：{error:#}"));
                 }
             }
             Err(error) => app.log(format!("无法使用全局快捷键：{error}")),
@@ -246,7 +313,12 @@ impl App {
         let network = Network::start(settings.clone(), &self.identity, media.clone())?;
         let engine = Engine::start(&settings, &self.directory, &self.identity)?;
         let playback = if settings.audio && settings.role == Role::Server {
-            match audio::playback(media.audio.clone(), settings.volume, self.status_tx.clone()) {
+            match audio::playback(
+                media.audio.clone(),
+                &settings.audio_output,
+                settings.volume,
+                self.status_tx.clone(),
+            ) {
                 Ok(stream) => Some(stream),
                 Err(error) => {
                     self.report(format!("无法播放远程音频：{error:#}"));
@@ -273,7 +345,7 @@ impl App {
             clipboard_session: Arc::new(()),
             settings,
             network,
-            engine,
+            engine: Some(engine),
             _capture: capture,
             _screen: screen,
             _playback: playback,
@@ -283,8 +355,46 @@ impl App {
     }
 
     fn save(&mut self) -> Result<()> {
+        self.configure_shortcut()?;
         config::save(&self.directory.join("settings.json"), &self.settings)?;
+        self.applied_history_limit = self.settings.history_limit;
+        if self.history.trim(self.applied_history_limit) {
+            self.flush_history();
+        }
         self.configure_discovery();
+        Ok(())
+    }
+
+    fn configure_shortcut(&mut self) -> Result<()> {
+        let text = self.settings.clipboard_shortcut.trim();
+        let next = if text.is_empty() {
+            None
+        } else {
+            let key: HotKey = text.parse().context("快捷键格式无效，例如 Ctrl+Shift+V")?;
+            anyhow::ensure!(
+                !key.mods.is_empty(),
+                "请至少使用一个修饰键，如 Ctrl、Alt 或 Cmd"
+            );
+            Some(key)
+        };
+        if next == self.clipboard_hotkey {
+            return Ok(());
+        }
+        let manager = self._hotkeys.as_ref().context("系统快捷键服务不可用")?;
+        if let Some(key) = next {
+            manager
+                .register(key)
+                .context("无法注册此快捷键，可能已被其他程序占用")?;
+        }
+        if let Some(old) = self.clipboard_hotkey
+            && let Err(error) = manager.unregister(old)
+        {
+            if let Some(key) = next {
+                let _ = manager.unregister(key);
+            }
+            return Err(error.into());
+        }
+        self.clipboard_hotkey = next;
         Ok(())
     }
 
@@ -308,11 +418,33 @@ impl App {
     }
 
     fn stop(&mut self) {
+        self.pair_inbox.clear();
+        if let Some(active) = &mut self.active {
+            active.network.files.shutdown();
+        }
+        self.collect_file_records();
         self.active = None;
         self.connected.clear();
         self.input_connected.clear();
         self.mirror_target = None;
         self.mirror_texture = None;
+    }
+
+    fn apply_layout(&mut self) -> Result<()> {
+        self.settings.validate()?;
+        config::save(&self.directory.join("settings.json"), &self.settings)?;
+        self.mirror(None);
+        if let Some(active) = &mut self.active {
+            self.input_connected.clear();
+            drop(active.engine.take());
+            active.engine = Some(Engine::start(
+                &self.settings,
+                &self.directory,
+                &self.identity,
+            )?);
+            active.settings.peers.clone_from(&self.settings.peers);
+        }
+        Ok(())
     }
 
     fn mirror(&mut self, target: Option<String>) {
@@ -328,6 +460,37 @@ impl App {
     }
 
     fn tick(&mut self, ctx: &Gui) {
+        self.pair_inbox.retain(|request| !request.reply.is_closed());
+        if let Some((name, pin, receiver)) = &self.pair_result {
+            match receiver.try_recv() {
+                Ok(Ok(())) => {
+                    let current = self.settings.role == Role::Client
+                        && &self.settings.name == name
+                        && config::normalize_pin(&self.settings.server_fingerprint).as_ref()
+                            == Some(pin);
+                    self.pair_result = None;
+                    if current && self.active.is_none() {
+                        if let Err(error) = self.start() {
+                            self.report(format!("配对成功，但连接启动失败：{error:#}"));
+                        } else {
+                            self.report("主机已接受配对，正在连接。");
+                        }
+                    } else {
+                        self.report("原配对请求已通过；当前配置已变更，未自动连接。");
+                    }
+                }
+                Ok(Err(error)) => {
+                    self.pair_result = None;
+                    self.report(format!("配对失败：{error:#}"));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pair_result = None;
+                    self.report("配对请求已结束。");
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        self.collect_file_records();
         if let Some(discovery) = &mut self.discovery {
             discovery.poll();
         }
@@ -336,9 +499,11 @@ impl App {
         let mut exited = false;
         let mut engine_failure = None;
         if let Some(active) = &mut self.active {
-            pending_logs.extend(active.engine.logs.try_iter().take(256));
+            if let Some(engine) = &mut active.engine {
+                pending_logs.extend(engine.logs.try_iter().take(256));
+                exited = engine.exited();
+            }
             events.extend(active.network.events.try_iter().take(24));
-            exited = active.engine.exited();
         }
         for line in pending_logs {
             if line.contains("failed to create event for windows event loop")
@@ -386,18 +551,40 @@ impl App {
             }
             self.log(line);
         }
-        if let Some(failure) = engine_failure {
-            self.stop();
-            self.report(failure);
-        } else if exited {
-            self.stop();
-            self.report("键鼠引擎已退出。请查看运行日志；检查端口占用和系统权限。");
+        if engine_failure.is_some() || exited {
+            let reason = engine_failure
+                .unwrap_or("键鼠引擎已退出。请查看运行日志；检查端口占用和系统权限。");
+            if let Some(active) = &mut self.active
+                && active.settings.role == Role::Server
+            {
+                drop(active.engine.take());
+                self.input_connected.clear();
+                self.mirror(None);
+                self.report(format!("{reason} 数据连接保留，可在设备页重试应用布局。"));
+            } else {
+                self.stop();
+                self.report(reason);
+            }
         }
         for event in events {
             if self.active.is_none() {
                 break;
             }
             match event {
+                Event::PairRequest(request) => {
+                    if !request.reply.is_closed()
+                        && self.pair_inbox.len() < 4
+                        && !self
+                            .pair_inbox
+                            .iter()
+                            .any(|pending| pending.pin == request.pin)
+                    {
+                        self.report(format!("{} 请求配对，请核对客户端指纹。", request.name));
+                        self.pair_inbox.push_back(request);
+                    } else {
+                        let _ = request.reply.send(false);
+                    }
+                }
                 Event::Status(status) => self.report(status),
                 Event::Connected(name) => {
                     self.connected.insert(name.clone());
@@ -418,7 +605,8 @@ impl App {
                 }
                 Event::Clipboard(origin, clip) => {
                     if self.settings.history {
-                        self.history.record(origin, clip.clone());
+                        self.history
+                            .record(origin, clip.clone(), self.applied_history_limit);
                         self.history_dirty = Some(Instant::now());
                     }
                     if let Some(active) = &self.active
@@ -439,6 +627,15 @@ impl App {
         {
             match outcome {
                 Outcome::Notice(message) => self.report(message),
+                Outcome::QuickCopy(token, result) => {
+                    if token == self.quick.generation {
+                        self.quick.copying = false;
+                        match result {
+                            Ok(()) => self.quick.open = false,
+                            Err(error) => self.quick.error = format!("复制失败：{error:#}"),
+                        }
+                    }
+                }
                 Outcome::Polled(result) => {
                     let Some((history, session)) = self.pending_poll.take() else {
                         continue;
@@ -448,8 +645,11 @@ impl App {
                             if clip.kind != ClipKind::Files || self.settings.clip.files =>
                         {
                             if history && self.settings.history {
-                                self.history
-                                    .record(self.settings.name.clone(), clip.clone());
+                                self.history.record(
+                                    self.settings.name.clone(),
+                                    clip.clone(),
+                                    self.applied_history_limit,
+                                );
                                 self.history_dirty = Some(Instant::now());
                             }
                             if let Some(active) = &self.active
@@ -496,12 +696,18 @@ impl App {
         while let Ok(status) = self.status_rx.try_recv() {
             self.report(status);
         }
-        for event in GlobalHotKeyEvent::receiver().try_iter() {
-            if self.clipboard_hotkey == Some(event.id) && event.state == HotKeyState::Pressed {
-                self.page = Page::Clipboard;
-                self.focus_search = true;
-                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
+        for event in self.hotkey_events.try_iter() {
+            if self
+                .clipboard_hotkey
+                .is_some_and(|key| key.id() == event.id)
+                && event.state == HotKeyState::Pressed
+            {
+                self.quick = QuickPanel {
+                    open: !self.quick.open,
+                    focus: true,
+                    generation: self.quick.generation.wrapping_add(1),
+                    ..Default::default()
+                };
             }
         }
         let screen = self
@@ -530,13 +736,112 @@ impl App {
         }
     }
 
+    fn collect_file_records(&mut self) {
+        let Some(active) = &self.active else { return };
+        let mut changed = false;
+        for record in active.network.files.records.try_iter() {
+            self.file_records.insert(0, record);
+            self.file_records.truncate(100);
+            changed = true;
+        }
+        if changed
+            && let Err(error) = config::save(
+                &self.directory.join("file-transfers.json"),
+                &self.file_records,
+            )
+        {
+            self.report(format!("无法保存传输历史：{error:#}"));
+        }
+    }
+
     fn files_page(&mut self, ui: &mut egui::Ui) {
-        use crate::transfer::Command;
         heading(
             ui,
-            "文件发送",
-            "文件只发往选定电脑，不写入剪贴板。对方确认后开始传输。",
+            "文件传输",
+            "选择一台在线电脑。只有对方确认接收，才会开始发送。",
         );
+        if ui.available_width() >= 760.0 {
+            ui.columns(2, |columns| {
+                columns[0].group(|ui| {
+                    self.file_composer(ui);
+                });
+                columns[1].group(|ui| {
+                    self.file_history_panel(ui);
+                });
+            });
+        } else {
+            ui.group(|ui| {
+                self.file_composer(ui);
+            });
+            ui.add_space(12.0);
+            self.file_history_panel(ui);
+        }
+    }
+
+    fn file_history_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("传输历史");
+            for (label, filter) in [("全部", None), ("发送", Some(false)), ("接收", Some(true))]
+            {
+                ui.selectable_value(&mut self.file_filter, filter, label);
+            }
+            if !self.file_records.is_empty()
+                && ui
+                    .small_button(if self.confirm_clear_files {
+                        "确认清空记录"
+                    } else {
+                        "清空历史"
+                    })
+                    .clicked()
+            {
+                if self.confirm_clear_files {
+                    match config::save(
+                        &self.directory.join("file-transfers.json"),
+                        &Vec::<crate::transfer::Record>::new(),
+                    ) {
+                        Ok(()) => self.file_records.clear(),
+                        Err(error) => self.report(format!("清空失败：{error:#}")),
+                    }
+                }
+                self.confirm_clear_files = !self.confirm_clear_files;
+            }
+            if self.confirm_clear_files && ui.small_button("取消").clicked() {
+                self.confirm_clear_files = false;
+            }
+        });
+        let mut visible = self
+            .file_records
+            .iter()
+            .filter(|record| {
+                self.file_filter
+                    .is_none_or(|received| received == record.received)
+            })
+            .peekable();
+        if visible.peek().is_none() {
+            ui.weak("暂无传输记录。历史仅保存在本机，最多 100 条。");
+        }
+        for record in visible {
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(&record.name);
+                ui.label(match record.outcome {
+                    crate::transfer::Outcome::Saved => "已完成",
+                    crate::transfer::Outcome::Stopped => "已中止",
+                    crate::transfer::Outcome::Failed => "失败",
+                });
+            });
+            ui.weak(format!(
+                "{} {}   ·   {}   ·   {}",
+                if record.received { "来自" } else { "发往" },
+                record.peer,
+                file_size(record.bytes),
+                age(record.timestamp)
+            ));
+        }
+    }
+
+    fn file_composer(&mut self, ui: &mut egui::Ui) {
+        use crate::transfer::Command;
         let Some(active) = &self.active else {
             ui.label("请先启动连接。");
             return;
@@ -546,6 +851,7 @@ impl App {
         let targets = network.file_targets();
         let mut action = None;
         if !view.active {
+            ui.strong("发送文件");
             if !targets.contains(&self.file_target) {
                 self.file_target.clear();
             }
@@ -569,8 +875,31 @@ impl App {
             }) {
                 self.file_source = path.display().to_string();
             }
-            ui.label("将文件拖到此页，或输入文件路径");
-            ui.text_edit_singleline(&mut self.file_source);
+            ui.horizontal_wrapped(|ui| {
+                #[cfg(any(windows, target_os = "macos"))]
+                if ui
+                    .button(if self.file_source.is_empty() {
+                        "选择文件…"
+                    } else {
+                        "更换文件…"
+                    })
+                    .clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_title("选择要发送的文件")
+                        .pick_file()
+                {
+                    self.file_source = path.display().to_string();
+                }
+                if !self.file_source.is_empty() && ui.small_button("移除选择").clicked() {
+                    self.file_source.clear();
+                }
+                ui.weak("也可拖入单个文件或粘贴路径");
+            });
+            ui.add(
+                egui::TextEdit::singleline(&mut self.file_source)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("待发送文件的路径"),
+            );
             if ui
                 .add_enabled(
                     !self.file_target.is_empty() && !self.file_source.is_empty(),
@@ -585,8 +914,11 @@ impl App {
             }
         } else {
             ui.label(format!(
-                "对端：{}　文件：{}　大小：{} 字节",
-                view.peer, view.name, view.size
+                "{}：{}　文件：{}　大小：{}",
+                if view.received { "来自" } else { "发往" },
+                view.peer,
+                view.name,
+                file_size(view.size)
             ));
             if view.pending {
                 if !self
@@ -598,7 +930,17 @@ impl App {
                     self.folder_offer = Some((view.peer.clone(), view.id));
                 }
                 ui.label("本次保存目录（可临时修改，不覆盖同名文件）");
-                ui.text_edit_singleline(&mut self.file_folder);
+                ui.horizontal(|ui| {
+                    ui.text_edit_singleline(&mut self.file_folder);
+                    #[cfg(any(windows, target_os = "macos"))]
+                    if ui.button("选择目录…").clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .set_title("选择接收目录")
+                            .pick_folder()
+                    {
+                        self.file_folder = path.display().to_string();
+                    }
+                });
                 if ui.button("接收并保存").clicked() {
                     action = Some(Command::Accept(
                         view.peer.clone(),
@@ -607,6 +949,11 @@ impl App {
                     ));
                 }
             } else {
+                ui.label(format!(
+                    "已处理 {} / {}",
+                    file_size(view.done),
+                    file_size(view.size)
+                ));
                 ui.add(
                     egui::ProgressBar::new((view.done as f64 / view.size.max(1) as f64) as f32)
                         .show_percentage(),
@@ -808,14 +1155,24 @@ impl App {
             {
                 ui.label("注意：确认将替换原主机指纹。");
             }
-            if ui.button("已核对，使用此设备").clicked() {
+            if ui
+                .add_enabled(
+                    self.pair_result.is_none(),
+                    egui::Button::new(if device.role == Role::Server {
+                        "已核对，请求主机配对"
+                    } else {
+                        "已核对，使用此设备"
+                    }),
+                )
+                .clicked()
+            {
                 if device.role == Role::Server {
                     self.settings.host = addr.to_string();
                     self.settings.input_port = device.input_port;
                     self.settings.data_port = device.data_port;
                     self.settings.server_fingerprint = device.pin;
                     self.settings.follow_discovered_host = true;
-                    self.report("主机配置已填入。请在主机添加本机，再启动连接。");
+                    self.send_pair_request();
                 } else if self.settings.peers.len() < 12
                     && !self.settings.name.eq_ignore_ascii_case(&device.name)
                     && !self.settings.peers.iter().any(|peer| {
@@ -843,8 +1200,7 @@ impl App {
         });
     }
 
-    fn devices(&mut self, ui: &mut egui::Ui) {
-        heading(ui, "设备与布局", "排列设备，然后把鼠标移到相邻屏幕边缘。");
+    fn local_pairing(&mut self, ui: &mut egui::Ui) {
         ui.group(|ui| {
             ui.horizontal(|ui| {
                 ui.strong("本机局域网 IPv4");
@@ -873,7 +1229,7 @@ impl App {
                 }
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("本机指纹");
             ui.label(
                 RichText::new(format!(
@@ -888,7 +1244,104 @@ impl App {
                 self.note = "已复制本机 SHA-256 指纹".into();
             }
         });
-        self.nearby_devices(ui);
+    }
+
+    fn send_pair_request(&mut self) {
+        if self.pair_result.is_some() {
+            return;
+        }
+        match crate::network::request_pair(&self.settings, &self.identity) {
+            Ok(receiver) => {
+                self.pair_result = Some((
+                    self.settings.name.clone(),
+                    config::normalize_pin(&self.settings.server_fingerprint).unwrap_or_default(),
+                    receiver,
+                ));
+                self.report("已发起配对，请在主机核对并接受（90 秒内）。");
+            }
+            Err(error) => self.report(format!("无法请求配对：{error:#}")),
+        }
+    }
+
+    fn approve_pair(&mut self, name: &str, pin: &str) -> Result<()> {
+        let active = self.active.as_ref().context("主机尚未启动")?;
+        anyhow::ensure!(active.settings.role == Role::Server, "仅主机能批准请求");
+        let mut settings = active.settings.clone();
+        let (x, y) = settings.next_position();
+        settings.peers.push(Peer {
+            name: name.into(),
+            fingerprint: pin.into(),
+            x,
+            y,
+        });
+        settings.validate()?;
+        config::save(&self.directory.join("settings.json"), &settings)?;
+        active.network.update_trusted(&settings, &self.identity)?;
+        let peer = settings.peers.last().unwrap().clone();
+        self.settings.peers.push(peer);
+        self.mirror(None);
+        self.input_connected.clear();
+        let active = self.active.as_mut().unwrap();
+        active.settings = settings;
+        drop(active.engine.take());
+        match Engine::start(&active.settings, &self.directory, &self.identity) {
+            Ok(engine) => active.engine = Some(engine),
+            Err(error) => self.report(format!("已配对，但键鼠未启动：{error:#}")),
+        }
+        Ok(())
+    }
+
+    fn pairing_dialog(&mut self, ctx: &Gui) {
+        let Some(request) = self.pair_inbox.front() else {
+            return;
+        };
+        let mut choice = None;
+        egui::Window::new("新设备请求配对")
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.strong(&request.name);
+                ui.label("请与客户端本机指纹核对，确认是你正在添加的电脑。");
+                ui.monospace(&request.pin);
+                ui.weak("接受会保存配对并短暂重连键鼠；现有数据连接不会中断。");
+                ui.horizontal(|ui| {
+                    if ui.button("拒绝").clicked() {
+                        choice = Some(false);
+                    }
+                    if ui.button("已核对，接受配对").clicked() {
+                        choice = Some(true);
+                    }
+                });
+            });
+        if let Some(accept) = choice
+            && let Some(request) = self.pair_inbox.pop_front()
+        {
+            let mut approved = false;
+            if accept && !request.reply.is_closed() {
+                match self.approve_pair(&request.name, &request.pin) {
+                    Ok(()) => approved = true,
+                    Err(error) => self.report(format!("无法接受配对：{error:#}")),
+                }
+            }
+            let _ = request.reply.send(approved);
+        }
+    }
+
+    fn devices(&mut self, ui: &mut egui::Ui) {
+        heading(
+            ui,
+            "设备与布局",
+            "查看本机配对信息，发现附近电脑，并调整跨屏位置。",
+        );
+        if ui.available_width() >= 760.0 {
+            ui.columns(2, |columns| {
+                self.local_pairing(&mut columns[0]);
+                self.nearby_devices(&mut columns[1]);
+            });
+        } else {
+            self.local_pairing(ui);
+            self.nearby_devices(ui);
+        }
         ui.add_space(10.0);
         if self.settings.role == Role::Client {
             ui.label(format!(
@@ -904,10 +1357,53 @@ impl App {
                     "已连接"
                 }
             ));
-            ui.label("在主机添加此客户端的设备名和指纹；在设置中填写主机地址和指纹。");
+            ui.label("新设备：先在设置中填写主机地址和指纹，再发送请求，由主机确认。");
+            if ui
+                .add_enabled(
+                    self.active.is_none() && self.pair_result.is_none(),
+                    egui::Button::new(if self.pair_result.is_some() {
+                        "等待主机确认…"
+                    } else {
+                        "向主机请求配对"
+                    }),
+                )
+                .clicked()
+            {
+                self.send_pair_request();
+            }
             return;
         }
         self.layout_diagram(ui);
+        ui.label("主机固定在 (0,0)。拖动客户端屏幕，或编辑下方列 / 行，然后应用布局。");
+        let changed = self.active.as_ref().is_none_or(|active| {
+            active.engine.is_none()
+                || active
+                    .settings
+                    .peers
+                    .iter()
+                    .zip(&self.settings.peers)
+                    .any(|(old, new)| (old.x, old.y) != (new.x, new.y))
+        });
+        if ui
+            .add_enabled(
+                changed,
+                egui::Button::new(if self.active.is_some() {
+                    "应用布局（键鼠短暂重连）"
+                } else {
+                    "保存布局"
+                }),
+            )
+            .clicked()
+        {
+            match self.apply_layout() {
+                Ok(()) => self.report(if self.active.is_some() {
+                    "已保存布局，键鼠正在重新连接。"
+                } else {
+                    "布局已保存。"
+                }),
+                Err(error) => self.report(format!("无法应用布局：{error:#}")),
+            }
+        }
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             ui.strong("已配对的客户端");
@@ -939,14 +1435,8 @@ impl App {
                         egui::TextEdit::singleline(&mut peer.name).desired_width(125.0),
                     );
                     ui.label("列 / 行");
-                    ui.add_enabled(
-                        self.active.is_none(),
-                        egui::DragValue::new(&mut peer.x).range(-12..=12),
-                    );
-                    ui.add_enabled(
-                        self.active.is_none(),
-                        egui::DragValue::new(&mut peer.y).range(-12..=12),
-                    );
+                    ui.add(egui::DragValue::new(&mut peer.x).range(-12..=12));
+                    ui.add(egui::DragValue::new(&mut peer.y).range(-12..=12));
                     if ui
                         .add_enabled(self.active.is_none(), egui::Button::new("移除"))
                         .clicked()
@@ -970,6 +1460,25 @@ impl App {
                     if input { "已连接" } else { "未连接" },
                     if data { "已连接" } else { "未连接" }
                 ));
+                if data
+                    && let Some(active) = &self.active
+                    && active.settings.audio
+                {
+                    ui.label(format!(
+                        "远程音频：{}",
+                        active.media.audio.reception(&peer.name)
+                    ));
+                    if let Some(playback) = &active._playback {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(format!("主机输出：{}", playback.device));
+                            if ui.small_button("试听主机输出").clicked() {
+                                playback.test(&active.media.audio);
+                            }
+                        });
+                    } else {
+                        ui.label("主机播放未启动，详见运行日志。");
+                    }
+                }
             });
         }
         if let Some(index) = remove {
@@ -977,7 +1486,7 @@ impl App {
         }
     }
 
-    fn layout_diagram(&self, ui: &mut egui::Ui) {
+    fn layout_diagram(&mut self, ui: &mut egui::Ui) {
         let mut nodes = vec![(self.settings.name.as_str(), 0.0, 0.0, true)];
         nodes.extend(self.settings.peers.iter().map(|peer| {
             (
@@ -1007,16 +1516,55 @@ impl App {
             },
         );
         let width = (rect.width() - 20.0) / (max_x - min_x + 1.0);
-        let height = (rect.height() - 20.0) / (max_y - min_y + 1.0);
+        let height = (rect.height() - 20.0) / (max_y - min_y + 3.0);
         let tile = vec2(width.min(125.0), height.min(64.0));
         let middle = rect.center();
-        for (name, column, row, host) in nodes {
-            let center = middle
+        let mut moved = None;
+        for (index, (name, column, row, host)) in nodes.into_iter().enumerate() {
+            let mut center = middle
                 + vec2(
                     (column - (max_x + min_x) * 0.5) * tile.x,
                     (row - (max_y + min_y) * 0.5) * tile.y,
                 );
-            let screen = egui::Rect::from_center_size(center, tile - vec2(6.0, 6.0));
+            let size = (tile - vec2(6.0, 6.0)).max(vec2(1.0, 1.0));
+            if !host {
+                let drag = ui
+                    .interact(
+                        egui::Rect::from_center_size(center, size),
+                        ui.id().with(("move-screen", index)),
+                        egui::Sense::drag(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::Grab);
+                if drag.dragged() || drag.drag_stopped() {
+                    let offset = drag.ctx.input(|input| {
+                        input
+                            .pointer
+                            .latest_pos()
+                            .zip(input.pointer.press_origin())
+                            .map(|(point, origin)| point - origin)
+                    });
+                    let key = drag.id.with("offset");
+                    let offset = drag.ctx.data_mut(|data| {
+                        if let Some(offset) = offset {
+                            data.insert_temp(key, offset);
+                        }
+                        let current = data.get_temp::<Vec2>(key).unwrap_or_default();
+                        if drag.drag_stopped() {
+                            data.remove::<Vec2>(key);
+                        }
+                        current
+                    });
+                    center += offset;
+                    if drag.drag_stopped() {
+                        moved = Some((
+                            index - 1,
+                            (column + offset.x / tile.x).round().clamp(-12.0, 12.0) as i16,
+                            (row + offset.y / tile.y).round().clamp(-12.0, 12.0) as i16,
+                        ));
+                    }
+                }
+            }
+            let screen = egui::Rect::from_center_size(center, size);
             painter.rect_filled(
                 screen,
                 7.0,
@@ -1036,6 +1584,10 @@ impl App {
                     Color32::WHITE,
                 );
             }
+        }
+        if let Some((index, column, row)) = moved {
+            self.settings.peers[index].x = column;
+            self.settings.peers[index].y = row;
         }
     }
 
@@ -1103,6 +1655,35 @@ impl App {
                         &self.displays,
                     );
                     ui.checkbox(&mut self.settings.audio, "在主机播放客户端系统音频");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("主机输出设备");
+                        if ui.button("列出 / 刷新设备").clicked() {
+                            match audio::outputs() {
+                                Ok(outputs) => self.audio_outputs = outputs,
+                                Err(error) => self.report(format!("读取输出设备失败：{error:#}")),
+                            }
+                        }
+                        egui::ComboBox::from_id_salt("audio-output")
+                            .selected_text(if self.settings.audio_output.is_empty() {
+                                "系统默认"
+                            } else {
+                                &self.settings.audio_output
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.settings.audio_output,
+                                    String::new(),
+                                    "系统默认",
+                                );
+                                for name in &self.audio_outputs {
+                                    ui.selectable_value(
+                                        &mut self.settings.audio_output,
+                                        name.clone(),
+                                        name,
+                                    );
+                                }
+                            });
+                    });
                     ui.add(
                         egui::Slider::new(&mut self.settings.volume, 0.0..=1.0)
                             .text("远程音量")
@@ -1131,6 +1712,27 @@ impl App {
             ui.group(|ui| {
                 ui.strong("剪贴板");
                 ui.checkbox(&mut self.settings.history, "记录本地与收到的剪贴板历史");
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("快捷面板热键");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings.clipboard_shortcut)
+                            .desired_width(155.0)
+                            .hint_text("例：Ctrl+Alt+V"),
+                    );
+                    if ui.small_button("恢复默认").clicked() {
+                        self.settings.clipboard_shortcut = "Ctrl+Shift+V".into();
+                    }
+                });
+                ui.weak("留空可禁用。保存后生效；macOS 也可使用 Cmd。");
+                ui.horizontal(|ui| {
+                    ui.label("历史最多保留");
+                    ui.add(
+                        egui::DragValue::new(&mut self.settings.history_limit)
+                            .range(1..=config::HISTORY_LIMIT_MAX)
+                            .suffix(" 条"),
+                    );
+                });
+                ui.weak("调低并保存会删除超出的旧记录，优先保留置顶项；总容量仍限 32 MiB。");
                 ui.checkbox(
                     &mut self.settings.clip.files,
                     "允许记录和同步文件（含视频）",
@@ -1188,7 +1790,7 @@ impl App {
         heading(
             ui,
             "剪贴板历史",
-            "搜索、置顶，或双击条目复制；Ctrl + Shift + V 打开历史。",
+            "搜索、置顶，或双击条目复制。全局快捷面板的热键可在设置中修改。",
         );
         ui.horizontal(|ui| {
             let search = ui.add(
@@ -1196,10 +1798,6 @@ impl App {
                     .desired_width(310.0)
                     .hint_text("搜索内容、类型或设备"),
             );
-            if self.focus_search {
-                search.request_focus();
-                self.focus_search = false;
-            }
             if search.changed() {
                 self.selected = 0;
             }
@@ -1226,34 +1824,167 @@ impl App {
                 self.clear_history = false;
             }
         });
-        let query = self.query.trim().to_lowercase();
-        let mut indices: Vec<_> =
-            self.history
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| {
-                    query.is_empty()
-                        || kind(entry.clip.kind).to_lowercase().contains(&query)
-                        || entry.origin.to_lowercase().contains(&query)
-                        || match entry.clip.kind {
-                            ClipKind::Text | ClipKind::Html => {
-                                String::from_utf8_lossy(&entry.clip.data)
-                                    .to_lowercase()
-                                    .contains(&query)
-                            }
-                            ClipKind::Files => crate::file_clip::entries(&entry.clip.data)
-                                .is_ok_and(|files| {
-                                    files
-                                        .iter()
-                                        .any(|(name, _)| name.to_lowercase().contains(&query))
-                                }),
-                            ClipKind::Image => false,
+        let indices = Self::history_matches(&self.history, &self.query);
+        self.history_rows(ui, indices);
+    }
+
+    fn history_matches(history: &History, search: &str) -> Vec<usize> {
+        let query = search.trim().to_lowercase();
+        let mut indices: Vec<_> = history
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                query.is_empty()
+                    || kind(entry.clip.kind).to_lowercase().contains(&query)
+                    || entry.origin.to_lowercase().contains(&query)
+                    || match entry.clip.kind {
+                        ClipKind::Text | ClipKind::Html => {
+                            String::from_utf8_lossy(&entry.clip.data)
+                                .to_lowercase()
+                                .contains(&query)
                         }
-                })
-                .map(|(index, _)| index)
-                .collect();
-        indices.sort_by_key(|index| !self.history.entries[*index].pinned);
+                        ClipKind::Files => {
+                            crate::file_clip::entries(&entry.clip.data).is_ok_and(|files| {
+                                files
+                                    .iter()
+                                    .any(|(name, _)| name.to_lowercase().contains(&query))
+                            })
+                        }
+                        ClipKind::Image => false,
+                    }
+            })
+            .map(|(index, _)| index)
+            .collect();
+        indices.sort_by_key(|index| !history.entries[*index].pinned);
+        indices
+    }
+
+    fn quick_panel(&mut self, ctx: &Gui) {
+        if !self.quick.open {
+            return;
+        }
+        let id = ViewportId::from_hash_of("eryflow-quick-clipboard");
+        let builder = ViewportBuilder::default()
+            .with_title("EryFlow · 快捷剪贴板")
+            .with_inner_size([495.0, 395.0])
+            .with_min_inner_size([330.0, 220.0])
+            .with_taskbar(false)
+            .with_window_level(WindowLevel::AlwaysOnTop)
+            .with_active(true);
+        ctx.show_viewport_immediate(id, builder, |panel, _| {
+            if panel.input(|input| {
+                input.viewport().close_requested() || input.key_pressed(egui::Key::Escape)
+            }) {
+                self.quick.open = false;
+                return;
+            }
+            egui::TopBottomPanel::top("quick-search").show(panel, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong("快捷剪贴板");
+                    ui.weak(format!("{} 条历史", self.history.entries.len()));
+                });
+                let search = ui.add(
+                    egui::TextEdit::singleline(&mut self.quick.query)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("搜索内容、文件名、类型或设备"),
+                );
+                if self.quick.focus {
+                    panel.send_viewport_cmd(ViewportCommand::Focus);
+                    search.request_focus();
+                    self.quick.focus = false;
+                }
+                if search.changed() {
+                    self.quick.selected = 0;
+                }
+            });
+            egui::TopBottomPanel::bottom("quick-help").show(panel, |ui| {
+                if self.quick.copying {
+                    ui.label("正在写入系统剪贴板…");
+                } else if !self.quick.error.is_empty() {
+                    ui.colored_label(egui::Color32::LIGHT_RED, &self.quick.error);
+                } else {
+                    ui.weak("↑ ↓ 选择　Enter / 单击复制　Esc 关闭");
+                }
+            });
+            let indices = Self::history_matches(&self.history, &self.quick.query);
+            let down = panel.input(|input| input.key_pressed(egui::Key::ArrowDown));
+            let up = panel.input(|input| input.key_pressed(egui::Key::ArrowUp));
+            let last = indices.len().saturating_sub(1);
+            self.quick.selected = self.quick.selected.min(last);
+            if down {
+                self.quick.selected = (self.quick.selected + 1).min(last);
+            }
+            if up {
+                self.quick.selected = self.quick.selected.saturating_sub(1);
+            }
+            let mut pick = panel
+                .input(|input| input.key_pressed(egui::Key::Enter))
+                .then(|| indices.get(self.quick.selected).copied())
+                .flatten();
+            egui::CentralPanel::default().show(panel, |ui| {
+                if indices.is_empty() {
+                    ui.weak(if self.history.entries.is_empty() {
+                        "还没有历史记录"
+                    } else {
+                        "没有匹配的结果"
+                    });
+                    return;
+                }
+                let row_height = 31.0;
+                let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
+                if down || up {
+                    let stride = row_height + ui.spacing().item_spacing.y;
+                    scroll = scroll.vertical_scroll_offset(
+                        (self.quick.selected as f32 * stride - ui.available_height() * 0.5)
+                            .max(0.0),
+                    );
+                }
+                scroll.show_rows(ui, row_height, indices.len(), |ui, rows| {
+                    for row in rows {
+                        let index = indices[row];
+                        let entry = &self.history.entries[index];
+                        let label = format!(
+                            "{}{}  ·  {}",
+                            if entry.pinned { "★ " } else { "" },
+                            kind(entry.clip.kind),
+                            Self::history_preview(entry)
+                        );
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), row_height],
+                                egui::Button::new(label)
+                                    .selected(row == self.quick.selected)
+                                    .truncate(),
+                            )
+                            .clicked()
+                        {
+                            pick = Some(index);
+                        }
+                    }
+                });
+            });
+            if let Some(index) = pick
+                && !self.quick.copying
+            {
+                match self
+                    .desktop
+                    .as_ref()
+                    .context("无法打开系统剪贴板")
+                    .and_then(|worker| {
+                        worker.quick_copy(
+                            self.history.entries[index].clip.clone(),
+                            self.quick.generation,
+                        )
+                    }) {
+                    Ok(()) => self.quick.copying = true,
+                    Err(error) => self.quick.error = format!("复制失败：{error:#}"),
+                }
+            }
+        });
+    }
+
+    fn history_rows(&mut self, ui: &mut egui::Ui, indices: Vec<usize>) {
         if indices.is_empty() {
             ui.add_space(15.0);
             ui.label("没有匹配的剪贴板记录。");
@@ -1272,37 +2003,21 @@ impl App {
         let mut remove = None;
         for (row, index) in indices.into_iter().enumerate() {
             let entry = &mut self.history.entries[index];
-            let snippet = match entry.clip.kind {
-                ClipKind::Image => "图像数据 (PNG)".into(),
-                ClipKind::Files => crate::file_clip::entries(&entry.clip.data)
-                    .map(|files| {
-                        let names = files
-                            .iter()
-                            .take(3)
-                            .map(|(name, _)| *name)
-                            .collect::<Vec<_>>()
-                            .join("、");
-                        format!(
-                            "{} 个文件：{}",
-                            files.len(),
-                            names.chars().take(94).collect::<String>()
-                        )
-                    })
-                    .unwrap_or_else(|_| "无效的文件记录".into()),
-                ClipKind::Text | ClipKind::Html => String::from_utf8_lossy(&entry.clip.data)
-                    .split_whitespace()
-                    .flat_map(|word| word.chars().chain([' ']))
-                    .take(94)
-                    .collect::<String>(),
-            };
+            let snippet = Self::history_preview(entry);
             ui.group(|ui| {
-                ui.horizontal(|ui| {
-                    let row_response =
-                        ui.selectable_label(row == self.selected, RichText::new(&snippet).strong());
-                    if row_response.clicked() {
-                        self.selected = row;
-                    }
-                    if row_response.double_clicked() || ui.small_button("复制").clicked() {
+                let row_response = ui.add(
+                    egui::Button::new(RichText::new(&snippet).strong())
+                        .selected(row == self.selected)
+                        .wrap(),
+                );
+                if row_response.clicked() {
+                    self.selected = row;
+                }
+                if row_response.double_clicked() {
+                    copy = Some(index);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("复制").clicked() {
                         copy = Some(index);
                     }
                     if ui
@@ -1347,8 +2062,38 @@ impl App {
     }
 }
 
+impl App {
+    fn history_preview(entry: &clipboard::Entry) -> String {
+        match entry.clip.kind {
+            ClipKind::Image => "图像数据 (PNG)".into(),
+            ClipKind::Files => crate::file_clip::entries(&entry.clip.data)
+                .map(|files| {
+                    let names = files
+                        .iter()
+                        .take(3)
+                        .map(|(name, _)| *name)
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    format!(
+                        "{} 个文件：{}",
+                        files.len(),
+                        names.chars().take(94).collect::<String>()
+                    )
+                })
+                .unwrap_or_else(|_| "无效的文件记录".into()),
+            ClipKind::Text | ClipKind::Html => String::from_utf8_lossy(&entry.clip.data)
+                .split_whitespace()
+                .flat_map(|word| word.chars().chain([' ']))
+                .take(94)
+                .collect(),
+        }
+    }
+}
+
 impl Drop for App {
     fn drop(&mut self) {
+        #[cfg(any(windows, target_os = "macos"))]
+        drop(self.tray.take());
         self.stop();
         self.finish_history_save();
         if self.history_dirty.is_some() {
@@ -1360,65 +2105,83 @@ impl Drop for App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &Gui, _: &mut eframe::Frame) {
+        #[cfg(windows)]
+        if let Some(tray) = &self.tray {
+            tray.handle_close(ctx);
+        }
         self.tick(ctx);
-        egui::SidePanel::left("navigation")
-            .exact_width(195.0)
-            .resizable(false)
-            .frame(
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(14, 23, 37))
-                    .inner_margin(egui::Margin::same(18)),
-            )
-            .show(ctx, |ui| {
-                ui.add_space(12.0);
-                ui.label(RichText::new("EryFlow").size(32.0).strong().color(ACCENT));
-                ui.label(RichText::new("跨设备桌面").weak());
-                ui.add_space(32.0);
-                for (page, name) in [
-                    (Page::Devices, "设备与布局"),
-                    (Page::Settings, "设置"),
-                    (Page::Clipboard, "剪贴板历史"),
-                    (
-                        Page::Files,
-                        if self
-                            .active
-                            .as_ref()
-                            .is_some_and(|active| active.network.files.view().pending)
-                        {
-                            "文件发送 · 待接收"
-                        } else {
-                            "文件发送"
-                        },
-                    ),
-                    (Page::Logs, "运行日志"),
-                ] {
-                    if ui
-                        .add_sized(
-                            [153.0, 35.0],
-                            egui::Button::new(name).selected(self.page == page),
-                        )
-                        .clicked()
-                    {
-                        self.page = page;
+        self.pairing_dialog(ctx);
+        let compact = ctx.screen_rect().width() < 940.0;
+        let pending_file = self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.network.files.view().pending);
+        let pages = [
+            (Page::Devices, "设备与布局"),
+            (Page::Clipboard, "剪贴板历史"),
+            (
+                Page::Files,
+                if pending_file {
+                    "文件传输 · 待接收"
+                } else {
+                    "文件传输"
+                },
+            ),
+            (Page::Settings, "设置"),
+            (Page::Logs, "运行日志"),
+        ];
+        if compact {
+            egui::TopBottomPanel::top("compact_navigation").show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("EryFlow").strong().color(ACCENT));
+                    for (page, name) in pages {
+                        ui.selectable_value(&mut self.page, page, name);
                     }
-                    ui.add_space(4.0);
-                }
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    ui.label(RichText::new("局域网 · 指纹配对").weak());
-                    ui.label(
-                        RichText::new(if self.active.is_some() {
-                            "●  运行中"
-                        } else {
-                            "○  已停止"
-                        })
-                        .color(if self.active.is_some() {
-                            Color32::LIGHT_GREEN
-                        } else {
-                            MUTED
-                        }),
-                    );
                 });
             });
+        } else {
+            egui::SidePanel::left("navigation")
+                .exact_width(195.0)
+                .resizable(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgb(14, 23, 37))
+                        .inner_margin(egui::Margin::same(18)),
+                )
+                .show(ctx, |ui| {
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("EryFlow").size(32.0).strong().color(ACCENT));
+                    ui.label(RichText::new("跨设备桌面").weak());
+                    ui.add_space(32.0);
+                    for (page, name) in pages {
+                        if ui
+                            .add_sized(
+                                [153.0, 35.0],
+                                egui::Button::new(name).selected(self.page == page),
+                            )
+                            .clicked()
+                        {
+                            self.page = page;
+                        }
+                        ui.add_space(4.0);
+                    }
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                        ui.label(RichText::new("局域网 · 指纹配对").weak());
+                        ui.label(
+                            RichText::new(if self.active.is_some() {
+                                "●  运行中"
+                            } else {
+                                "○  已停止"
+                            })
+                            .color(if self.active.is_some() {
+                                Color32::LIGHT_GREEN
+                            } else {
+                                MUTED
+                            }),
+                        );
+                    });
+                });
+        }
         egui::TopBottomPanel::top("header")
             .frame(
                 egui::Frame::NONE
@@ -1465,10 +2228,11 @@ impl eframe::App for App {
             .frame(
                 egui::Frame::NONE
                     .fill(SURFACE)
-                    .inner_margin(egui::Margin::same(22)),
+                    .inner_margin(egui::Margin::same(if compact { 14 } else { 22 })),
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
+                    .id_salt(("page-content", self.page))
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.page {
                         Page::Devices => self.devices(ui),
@@ -1487,6 +2251,7 @@ impl eframe::App for App {
                     });
             });
         self.fullscreen(ctx);
+        self.quick_panel(ctx);
         ctx.request_repaint_after(if self.mirror_target.is_some() {
             Duration::from_millis(30)
         } else if self.active.is_some() {
@@ -1622,6 +2387,15 @@ fn kind(kind: ClipKind) -> &'static str {
         ClipKind::Files => "文件（含视频）",
     }
 }
+fn file_size(bytes: u64) -> String {
+    for (unit, scale) in [("GiB", 1_u64 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)] {
+        if bytes >= scale {
+            return format!("{:.1} {unit}", bytes as f64 / scale as f64);
+        }
+    }
+    format!("{bytes} B")
+}
+
 fn age(timestamp: u64) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

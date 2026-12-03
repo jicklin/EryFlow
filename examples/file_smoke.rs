@@ -39,28 +39,18 @@ fn main() -> anyhow::Result<()> {
     let server = std::net::TcpListener::bind("127.0.0.1:0")?;
     let data_port = server.local_addr()?.port();
     drop(server);
-    let hostnet = Network::start(
-        Settings {
-            bind: "127.0.0.1".into(),
-            name: "host".into(),
-            data_port,
-            peers: vec![
-                Peer {
-                    name: "alpha".into(),
-                    fingerprint: a.pin.clone(),
-                    ..Default::default()
-                },
-                Peer {
-                    name: "beta".into(),
-                    fingerprint: b.pin.clone(),
-                    ..Default::default()
-                },
-            ],
+    let mut host_settings = Settings {
+        bind: "127.0.0.1".into(),
+        name: "host".into(),
+        data_port,
+        peers: vec![Peer {
+            name: "alpha".into(),
+            fingerprint: a.pin.clone(),
             ..Default::default()
-        },
-        &host,
-        Arc::new(Media::default()),
-    )?;
+        }],
+        ..Default::default()
+    };
+    let hostnet = Network::start(host_settings.clone(), &host, Arc::new(Media::default()))?;
     let connect = |name: &str, id: &identity::Identity| {
         Network::start(
             Settings {
@@ -76,6 +66,40 @@ fn main() -> anyhow::Result<()> {
         )
     };
     let alpha = connect("alpha", &a)?;
+    let applicant = Settings {
+        role: Role::Client,
+        name: "beta".into(),
+        host: "127.0.0.1".into(),
+        server_fingerprint: host.pin.clone(),
+        data_port,
+        ..Default::default()
+    };
+    for accept in [false, true] {
+        let result = network::request_pair(&applicant, &b)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let network::Event::PairRequest(request) = hostnet
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))?
+            {
+                assert_eq!(request.pin, b.pin);
+                assert_eq!(request.name, "beta");
+                assert!(!hostnet.file_targets().contains(&request.name));
+                if accept {
+                    host_settings.peers.push(Peer {
+                        name: request.name,
+                        fingerprint: request.pin,
+                        x: 1,
+                        y: 0,
+                    });
+                    hostnet.update_trusted(&host_settings, &host)?;
+                }
+                assert!(request.reply.send(accept).is_ok());
+                break;
+            }
+        }
+        assert_eq!(result.recv_timeout(Duration::from_secs(5))?.is_ok(), accept);
+    }
     let beta = connect("beta", &b)?;
     wait(|| alpha.file_targets().contains(&"beta".into()))?;
     let src = root.join("movie.mp4");
@@ -114,6 +138,34 @@ fn main() -> anyhow::Result<()> {
         };
         beta.files.submit(cmd)?;
         wait(|| !alpha.files.view().active && !beta.files.view().active)?;
+        let sent = alpha.files.records.recv_timeout(Duration::from_secs(1))?;
+        let received = beta.files.records.recv_timeout(Duration::from_secs(1))?;
+        assert!(!sent.received && received.received);
+        assert_eq!(sent.name, "movie.mp4");
+        assert_eq!(received.bytes, bytes.len() as u64);
+        assert_eq!(sent.peer, "beta");
+        assert_eq!(received.peer, "alpha");
+        assert_eq!(
+            received.outcome,
+            match action {
+                "accept" => transfer::Outcome::Saved,
+                "collision" => transfer::Outcome::Failed,
+                _ => transfer::Outcome::Stopped,
+            }
+        );
+        assert_eq!(
+            sent.outcome,
+            if action == "accept" {
+                transfer::Outcome::Saved
+            } else {
+                transfer::Outcome::Stopped
+            }
+        );
+        let journal = root.join("transfer-history.json");
+        config::save(&journal, &vec![received])?;
+        let restored: Vec<transfer::Record> = config::load(&journal)?;
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].name, sent.name);
         if action == "accept" {
             assert!(alpha.files.view().status.contains("已保存"));
             fs::write(dir.join("movie.mp4"), {

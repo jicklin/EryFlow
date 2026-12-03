@@ -23,6 +23,14 @@ pub struct Identity {
     key: PrivateKeyDer<'static>,
 }
 impl Identity {
+    pub fn for_listener(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            pin: self.pin.clone(),
+            cert: self.cert.clone(),
+            key: self.key.clone_key(),
+        }
+    }
     pub fn load(directory: &Path) -> Result<Self> {
         let path = directory.join("identity.pem");
         if !path.exists() {

@@ -63,6 +63,7 @@ stage_done
 stage_start '组装应用、签名并校验'
 cp "$root/target/$target/release/eryflow" "$app/Contents/MacOS/EryFlow"
 cp README.md THIRD_PARTY.md "$app/Contents/Resources/"
+cp assets/icons/EryFlow.icns "$app/Contents/Resources/"
 cp "$root/scripts/macos.Info.plist" "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
 identity="${ERYFLOW_CODESIGN_IDENTITY:--}"

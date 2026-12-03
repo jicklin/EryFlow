@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::{mpsc as queue, watch},
     task::JoinSet,
@@ -23,12 +23,79 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 const VERSION: u16 = 3;
 const DEADLINE: Duration = Duration::from_secs(10);
 
+fn trusted_names(settings: &Settings) -> HashMap<String, String> {
+    settings
+        .peers
+        .iter()
+        .filter_map(|peer| normalize_pin(&peer.fingerprint).map(|pin| (pin, peer.name.clone())))
+        .collect()
+}
+
 pub enum Event {
+    PairRequest(PairRequest),
     Status(String),
     Connected(String),
     Disconnected(String),
     Clipboard(String, Arc<Clip>),
     ScreenError(String, String),
+}
+
+pub struct PairRequest {
+    pub name: String,
+    pub pin: String,
+    pub reply: tokio::sync::oneshot::Sender<bool>,
+}
+
+const PAIR_MAGIC: &[u8; 5] = b"EPAI1";
+
+pub fn request_pair(
+    settings: &Settings,
+    identity: &Identity,
+) -> Result<mpsc::Receiver<Result<()>>> {
+    ensure!(settings.role == Role::Client, "仅客户端能请求配对");
+    settings.validate()?;
+    let tls = identity
+        .client(normalize_pin(&settings.server_fingerprint).context("请先核对主机指纹")?)?;
+    let settings = settings.clone();
+    let pin = identity.pin.clone();
+    let (sender, result) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("pair-request".into())
+        .spawn(move || {
+            let request = || -> Result<()> {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(async {
+                        let mut stream = timeout(DEADLINE, async {
+                            let mut socket =
+                                TcpStream::connect((settings.host.as_str(), settings.data_port))
+                                    .await?;
+                            socket.write_all(PAIR_MAGIC).await?;
+                            socket.write_all(pin.as_bytes()).await?;
+                            let mut tls = TlsConnector::from(Arc::new(tls))
+                                .connect(ServerName::try_from("eryflow.local")?, socket)
+                                .await?;
+                            tls.write_u8(settings.name.len() as u8).await?;
+                            tls.write_all(settings.name.as_bytes()).await?;
+                            tls.flush().await?;
+                            Ok::<_, anyhow::Error>(tls)
+                        })
+                        .await
+                        .context("无法连接配对服务，请检查地址、版本和主机是否已启动")??;
+                        ensure!(
+                            timeout(Duration::from_secs(95), stream.read_u8())
+                                .await
+                                .context("等待主机审批超时")??
+                                == 1,
+                            "主机拒绝或未能保存配对"
+                        );
+                        Ok(())
+                    })
+            };
+            let _ = sender.send(request());
+        })?;
+    Ok(result)
 }
 
 #[derive(Default)]
@@ -49,6 +116,7 @@ struct Link {
 type Links = Arc<Mutex<HashMap<String, Link>>>;
 
 struct Session {
+    trusted: Mutex<Option<(TlsAcceptor, HashMap<String, String>)>>,
     settings: Settings,
     links: Links,
     events: mpsc::SyncSender<Event>,
@@ -99,7 +167,14 @@ impl Network {
         let (stop, cancelled) = watch::channel(false);
         let (capture_tx, capture) = watch::channel(false);
         let (file_in, requests) = mpsc::sync_channel(16);
+        let trusted = server.as_ref().map(|config| {
+            (
+                TlsAcceptor::from(Arc::new(config.clone())),
+                trusted_names(&settings),
+            )
+        });
         let session = Arc::new(Session {
+            trusted: Mutex::new(trusted),
             devices: watch::channel(Vec::new()).0,
             file_in: file_in.clone(),
             settings,
@@ -118,13 +193,14 @@ impl Network {
             .worker_threads(2)
             .enable_all()
             .build()?;
+        let pair_identity = Arc::new(identity.for_listener());
         let worker = std::thread::spawn({
             let session = session.clone();
             move || {
                 runtime.block_on(async {
                 let service = async {
                     match (server, client, listener) {
-                        (Some(config), _, Some(listener)) => session.clone().listen(TlsAcceptor::from(Arc::new(config)), TcpListener::from_std(listener)?).await,
+                        (Some(_), _, Some(listener)) => session.clone().listen(pair_identity, TcpListener::from_std(listener)?).await,
                         (_, Some(config), _) => session.clone().reconnect(TlsConnector::from(Arc::new(config))).await,
                         _ => Ok(()),
                     }
@@ -152,6 +228,13 @@ impl Network {
             self.session
                 .distribute(&self.session.settings.name, clip, None);
         }
+    }
+
+    pub fn update_trusted(&self, settings: &Settings, identity: &Identity) -> Result<()> {
+        let names = trusted_names(settings);
+        let tls = identity.server(names.keys().cloned().collect())?;
+        *self.session.trusted.lock().unwrap() = Some((TlsAcceptor::from(Arc::new(tls)), names));
+        Ok(())
     }
 
     pub fn file_targets(&self) -> Vec<String> {
@@ -253,7 +336,7 @@ impl Session {
         let _ = self.events.try_send(event);
     }
 
-    async fn listen(self: Arc<Self>, acceptor: TlsAcceptor, listener: TcpListener) -> Result<()> {
+    async fn listen(self: Arc<Self>, identity: Arc<Identity>, listener: TcpListener) -> Result<()> {
         let address = listener.local_addr()?;
         self.emit(Event::Status(format!("数据服务监听 {address}")));
         let mut tasks = JoinSet::new();
@@ -261,16 +344,20 @@ impl Session {
             tokio::select! {
                 result = listener.accept(), if tasks.len() < 20 => {
                     let (socket, _) = result?;
-                    let session = self.clone(); let acceptor = acceptor.clone();
+                    let session = self.clone(); let identity = identity.clone();
                     tasks.spawn(async move {
                         let result = async {
                             socket.set_nodelay(true)?;
+                            let mut first = [0u8;1];
+                            ensure!(timeout(DEADLINE, socket.peek(&mut first)).await?? == 1,"客户端已离开");
+                            if first[0] == PAIR_MAGIC[0] { return session.pairing(socket, &identity).await; }
+                            let (acceptor, names) = session.trusted.lock().unwrap().as_ref().context("配对配置不存在")?.clone();
                             let mut tls = timeout(DEADLINE, acceptor.accept(socket)).await??;
                             let cert = tls.get_ref().1.peer_certificates().and_then(|list| list.first()).context("缺少设备证书")?;
                             let pin = fingerprint(cert);
-                            let peer = session.settings.peers.iter().find(|peer| normalize_pin(&peer.fingerprint).as_ref() == Some(&pin)).context("设备未配对")?;
+                            let expected = names.get(&pin).context("设备未配对")?;
                             let name = session.hello(&mut tls).await?;
-                            ensure!(name == peer.name, "证书对应的设备名应为 {}，而不是 {name}", peer.name);
+                            ensure!(&name == expected, "证书对应的设备名应为 {expected}，而不是 {name}");
                             session.link(tls, name).await
                         }.await;
                         if let Err(error) = result { session.emit(Event::Status(format!("客户端连接结束：{error:#}"))); }
@@ -279,6 +366,51 @@ impl Session {
                 _ = tasks.join_next(), if !tasks.is_empty() => {},
             }
         }
+    }
+
+    async fn pairing(&self, mut socket: TcpStream, identity: &Identity) -> Result<()> {
+        let (mut stream, name, pin) = timeout(DEADLINE, async {
+            let mut magic = [0; 5];
+            socket.read_exact(&mut magic).await?;
+            ensure!(&magic == PAIR_MAGIC, "无效配对请求");
+            let mut bytes = [0; 64];
+            socket.read_exact(&mut bytes).await?;
+            let pin = normalize_pin(std::str::from_utf8(&bytes)?).context("请求指纹无效")?;
+            ensure!(pin != identity.pin, "不能与本机配对");
+            let acceptor = TlsAcceptor::from(Arc::new(
+                identity.server([pin.clone()].into_iter().collect())?,
+            ));
+            let mut stream = acceptor.accept(socket).await?;
+            let len = stream.read_u8().await? as usize;
+            ensure!((1..=63).contains(&len), "设备名称长度无效");
+            let mut bytes = vec![0; len];
+            stream.read_exact(&mut bytes).await?;
+            let name = String::from_utf8(bytes)?;
+            ensure!(crate::config::valid_name(&name), "设备名称无效");
+            Ok::<_, anyhow::Error>((stream, name, pin))
+        })
+        .await??;
+        let (reply, decision) = tokio::sync::oneshot::channel();
+        let known = self
+            .trusted
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|(_, names)| names.get(&pin).cloned());
+        let accepted = if let Some(existing) = known {
+            existing == name
+        } else if self
+            .events
+            .try_send(Event::PairRequest(PairRequest { name, pin, reply }))
+            .is_ok()
+        {
+            tokio::select! { result = timeout(Duration::from_secs(90),decision) => matches!(result, Ok(Ok(true))), _ = stream.read_u8() => false }
+        } else {
+            false
+        };
+        stream.write_u8(u8::from(accepted)).await?;
+        stream.shutdown().await?;
+        Ok(())
     }
 
     async fn reconnect(self: Arc<Self>, connector: TlsConnector) -> Result<()> {

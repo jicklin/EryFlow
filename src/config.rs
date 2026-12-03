@@ -48,6 +48,8 @@ impl Default for ClipPolicy {
     }
 }
 
+pub const HISTORY_LIMIT_MAX: usize = 1000;
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -67,8 +69,11 @@ pub struct Settings {
     pub mirror_display: usize,
     pub audio: bool,
     pub volume: f32,
+    pub audio_output: String,
     pub clip: ClipPolicy,
     pub history: bool,
+    pub history_limit: usize,
+    pub clipboard_shortcut: String,
     pub receive_folder: String,
 }
 impl Default for Settings {
@@ -90,8 +95,11 @@ impl Default for Settings {
             mirror_display: 1,
             audio: false,
             volume: 0.8,
+            audio_output: String::new(),
             clip: ClipPolicy::default(),
             history: true,
+            history_limit: 150,
+            clipboard_shortcut: "Ctrl+Shift+V".into(),
             receive_folder: String::new(),
         }
     }

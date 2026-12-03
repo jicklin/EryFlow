@@ -5,6 +5,7 @@
   <key>CFBundleExecutable</key><string>EryFlow</string>
   <key>CFBundleIdentifier</key><string>com.eryflow.desktop</string>
   <key>CFBundleName</key><string>EryFlow</string>
+  <key>CFBundleIconFile</key><string>EryFlow.icns</string>
   <key>CFBundleDisplayName</key><string>EryFlow</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>1</string>

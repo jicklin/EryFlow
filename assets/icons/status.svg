@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <title>EryFlow · 跨屏光标</title>
+  <g fill="none" stroke="#141d2c" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M11.5 14H3v11h11v-5M6 28h5M19 5h10v12h-7"/>
+    <path d="M7 20c5 0 9-3 13-8"/>
+  </g>
+  <path d="m15 10 10-4-3 11-2-4-3 3-2-2 3-3z" fill="#141d2c"/>
+</svg>

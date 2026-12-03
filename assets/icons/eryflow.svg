@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>EryFlow · 跨屏穿梭</title>
+  <defs>
+    <linearGradient id="night" x2="1" y2="1" gradientUnits="objectBoundingBox"><stop stop-color="#203c56"/><stop offset="1" stop-color="#101a31"/></linearGradient>
+    <linearGradient id="relay"><stop stop-color="#66deff"/><stop offset="1" stop-color="#88ffce"/></linearGradient>
+  </defs>
+  <rect x="4" y="4" width="248" height="248" rx="58" fill="url(#night)"/>
+  <rect x="6" y="6" width="244" height="244" rx="56" fill="none" stroke="#a6efff" stroke-opacity=".14" stroke-width="3"/>
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <g fill="#18354b" stroke="#68d6e6" stroke-width="7">
+      <rect x="30" y="119" width="81" height="62" rx="11"/>
+      <path d="M56 193h29m-14-11v11"/>
+    </g>
+    <g fill="#224841" stroke="#8deac4" stroke-width="7">
+      <rect x="139" y="55" width="85" height="66" rx="11"/>
+      <path d="M166 133h29m-14-11v11"/>
+    </g>
+    <g fill="none" stroke="#96abae" stroke-width="4"><path d="M45 160h4m5 0h4m5 0h4m5 0h4m5 0h4m5 0h4M50 169h7m6 0h18"/></g>
+    <path d="M177 70h13l9 9v22h-22z" fill="#375f55" stroke="#c1f9dc" stroke-width="4"/><path d="M189 71v9h9" fill="none" stroke="#c1f9dc" stroke-width="3"/>
+    <path d="M50 145c40 3 67-8 95-43" fill="none" stroke="#162b3b" stroke-width="19"/>
+    <path d="M50 145c40 3 67-8 95-43" fill="none" stroke="url(#relay)" stroke-width="8"/>
+    <path d="m124 100 39-16-13 41-7-14-10 10-7-7 11-10z" fill="#f1fff7" stroke="#172e3c" stroke-width="4" paint-order="stroke"/>
+    <path d="M140 169v8m9-15v22m9-28v34m9-27v20m9-14v7" fill="none" stroke="#a3dccd" stroke-width="5"/>
+  </g>
+</svg>

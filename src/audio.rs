@@ -8,30 +8,55 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Default)]
 pub struct Mixer {
     sources: Mutex<HashMap<String, Source>>,
+    test_frames: AtomicU32,
 }
 #[derive(Default)]
 struct Source {
     frames: VecDeque<[f32; 2]>,
     playing: bool,
+    packets: u64,
+    last_packet: Option<Instant>,
+    last_signal: Option<Instant>,
+    recent_peak: u16,
+    peak_since: Option<Instant>,
+    last_mixed: Option<Instant>,
 }
 impl Mixer {
     pub fn push(&self, name: &str, bytes: &[u8]) {
         let mut sources = self.sources.lock().unwrap();
         let source = sources.entry(name.to_owned()).or_default();
+        let now = Instant::now();
+        source.packets = source.packets.saturating_add(1);
+        source.last_packet = Some(now);
+        if source
+            .peak_since
+            .is_none_or(|start| now.duration_since(start) >= Duration::from_secs(1))
+        {
+            source.recent_peak = 0;
+            source.peak_since = Some(now);
+        }
         for frame in bytes.as_chunks::<4>().0 {
-            source.frames.push_back([
-                i16::from_le_bytes([frame[0], frame[1]]) as f32 / 32768.0,
-                i16::from_le_bytes([frame[2], frame[3]]) as f32 / 32768.0,
-            ]);
+            let left = i16::from_le_bytes([frame[0], frame[1]]);
+            let right = i16::from_le_bytes([frame[2], frame[3]]);
+            if left != 0 || right != 0 {
+                source.last_signal = Some(now);
+            }
+            source.recent_peak = source
+                .recent_peak
+                .max(left.unsigned_abs())
+                .max(right.unsigned_abs());
+            source
+                .frames
+                .push_back([left as f32 / 32768.0, right as f32 / 32768.0]);
         }
         while source.frames.len() > 5_760 {
             source.frames.pop_front();
@@ -39,6 +64,50 @@ impl Mixer {
     }
     pub fn remove(&self, name: &str) {
         self.sources.lock().unwrap().remove(name);
+    }
+
+    pub fn reception(&self, name: &str) -> String {
+        let sources = self.sources.lock().unwrap();
+        let Some(source) = sources.get(name) else {
+            return "未收到音频包".into();
+        };
+        let state = if source
+            .last_packet
+            .is_some_and(|time| time.elapsed() > Duration::from_secs(2))
+        {
+            "音频包已中断"
+        } else if source
+            .last_signal
+            .is_some_and(|time| time.elapsed() <= Duration::from_secs(2))
+        {
+            "收到非静音音频"
+        } else {
+            "收到音频包，但采样为静音"
+        };
+        let peak = if source.recent_peak == 0
+            || source
+                .last_packet
+                .is_none_or(|time| time.elapsed() > Duration::from_secs(2))
+        {
+            "−∞".into()
+        } else {
+            format!(
+                "{:.0}",
+                20.0 * (source.recent_peak as f32 / 32768.0).log10()
+            )
+        };
+        let mixed = if source
+            .last_mixed
+            .is_some_and(|time| time.elapsed() <= Duration::from_secs(2))
+        {
+            "已送入播放回调"
+        } else {
+            "暂无有声样本送入播放回调"
+        };
+        format!(
+            "{state}（累计 {} 包，峰值 {peak} dBFS，{mixed}）",
+            source.packets
+        )
     }
     pub fn clear(&self) {
         self.sources.lock().unwrap().clear();
@@ -53,6 +122,8 @@ impl Mixer {
         volume: f32,
     ) {
         let mut sources = self.sources.lock().unwrap();
+        let now = Instant::now();
+        let mut tone = self.test_frames.swap(0, Ordering::Relaxed);
         for frame in output.chunks_mut(channels) {
             let mut mixed = [0.0f32; 2];
             *phase += u64::from(AUDIO_RATE);
@@ -66,6 +137,9 @@ impl Mixer {
                     if let Some(sample) = source.frames.front() {
                         mixed[0] += sample[0];
                         mixed[1] += sample[1];
+                        if sample[0] != 0.0 || sample[1] != 0.0 {
+                            source.last_mixed = Some(now);
+                        }
                     }
                     for _ in 0..advance {
                         if source.frames.pop_front().is_none() {
@@ -77,6 +151,13 @@ impl Mixer {
                     }
                 }
             }
+            if tone > 0 {
+                let value =
+                    0.12 * (tone as f32 * std::f32::consts::TAU * 440.0 / rate as f32).sin();
+                mixed[0] += value;
+                mixed[1] += value;
+                tone -= 1;
+            }
             for (index, sample) in frame.iter_mut().enumerate() {
                 let value = if channels == 1 {
                     (mixed[0] + mixed[1]) * 0.5
@@ -86,17 +167,44 @@ impl Mixer {
                 *sample = T::from_sample((value * volume).clamp(-1.0, 1.0));
             }
         }
+        self.test_frames.fetch_max(tone, Ordering::Relaxed);
+    }
+}
+
+pub fn outputs() -> Result<Vec<String>> {
+    Ok(cpal::default_host()
+        .output_devices()?
+        .filter_map(|device| device.name().ok())
+        .collect())
+}
+
+pub struct Playback {
+    _stream: cpal::Stream,
+    pub device: String,
+    rate: u32,
+}
+impl Playback {
+    pub fn test(&self, mixer: &Mixer) {
+        mixer.test_frames.store(self.rate / 2, Ordering::Relaxed);
     }
 }
 
 pub fn playback(
     mixer: Arc<Mixer>,
+    selected: &str,
     volume: f32,
     status: mpsc::Sender<String>,
-) -> Result<cpal::Stream> {
-    let device = cpal::default_host()
-        .default_output_device()
-        .context("主机没有默认音频输出设备")?;
+) -> Result<Playback> {
+    let host = cpal::default_host();
+    let device = if selected.is_empty() {
+        host.default_output_device()
+            .context("主机没有默认音频输出设备")?
+    } else {
+        host.output_devices()?
+            .find(|device| device.name().ok().as_deref() == Some(selected))
+            .context("所选输出设备不可用，请重新选择")?
+    };
+    let device_name = device.name().unwrap_or_else(|_| "未知设备".into());
     let supported = device.default_output_config()?;
     let config = supported.config();
     let channels = usize::from(config.channels);
@@ -126,7 +234,11 @@ pub fn playback(
         format => anyhow::bail!("不支持的输出格式：{format}"),
     };
     stream.play()?;
-    Ok(stream)
+    Ok(Playback {
+        _stream: stream,
+        device: device_name,
+        rate,
+    })
 }
 
 pub struct Capture {

@@ -1,5 +1,6 @@
 use crate::wire::{CHUNK, FileMsg};
 use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -16,6 +17,39 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Outcome {
+    Saved,
+    Stopped,
+    Failed,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Record {
+    pub received: bool,
+    pub name: String,
+    pub peer: String,
+    pub bytes: u64,
+    pub outcome: Outcome,
+    pub timestamp: u64,
+}
+
+impl Record {
+    fn new(view: &View, outcome: Outcome) -> Self {
+        Self {
+            received: view.received,
+            name: view.name.clone(),
+            peer: view.peer.clone(),
+            bytes: view.size,
+            outcome,
+            timestamp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        }
+    }
+}
+
 pub enum Command {
     Send(String, PathBuf),
     Accept(String, u64, PathBuf),
@@ -25,6 +59,7 @@ pub enum Command {
 
 #[derive(Clone, Default)]
 pub struct View {
+    pub received: bool,
     pub peer: String,
     pub id: u64,
     pub name: String,
@@ -50,6 +85,7 @@ struct Task {
 }
 
 pub struct Transfers {
+    pub records: mpsc::Receiver<Record>,
     tx: mpsc::SyncSender<Command>,
     view: Arc<Mutex<View>>,
     stop: Arc<AtomicBool>,
@@ -65,6 +101,7 @@ impl Transfers {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let shared = view.clone();
+        let (completed, records) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("file-transfer".into())
             .spawn(move || {
@@ -87,8 +124,10 @@ impl Transfers {
                         handle(&mut task, command.unwrap(), &send)
                     };
                     match result {
-                        Ok(Some(status)) => {
-                            task = None;
+                        Ok(Some((outcome, status))) => {
+                            if let Some(job) = task.take() {
+                                let _ = completed.send(Record::new(&job.view, outcome));
+                            }
                             *shared.lock().unwrap() = View {
                                 status,
                                 ..Default::default()
@@ -96,6 +135,7 @@ impl Transfers {
                         }
                         Err(error) => {
                             if let Some(job) = task.take() {
+                                let _ = completed.send(Record::new(&job.view, Outcome::Failed));
                                 let _ = send(
                                     &job.view.peer,
                                     job.view.id,
@@ -114,8 +154,12 @@ impl Transfers {
                         }
                     }
                 }
+                if let Some(job) = task.take() {
+                    let _ = completed.send(Record::new(&job.view, Outcome::Stopped));
+                }
             })?;
         Ok(Self {
+            records,
             tx,
             view,
             stop,
@@ -130,13 +174,16 @@ impl Transfers {
             .try_send(cmd)
             .map_err(|_| anyhow::anyhow!("文件服务正忙或已关闭"))
     }
-}
-impl Drop for Transfers {
-    fn drop(&mut self) {
+    pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+impl Drop for Transfers {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -144,7 +191,7 @@ fn handle(
     task: &mut Option<Task>,
     cmd: Command,
     send: &impl Fn(&str, u64, FileMsg) -> Result<()>,
-) -> Result<Option<String>> {
+) -> Result<Option<(Outcome, String)>> {
     let (peer, id, msg) = match cmd {
         Command::Send(peer, path) => {
             if task.is_some() {
@@ -160,20 +207,16 @@ fn handle(
             let file = File::open(path)?;
             let size = file.metadata()?.len();
             let id = std::hash::RandomState::new().hash_one((&peer, &name, size));
-            send(
-                &peer,
-                id,
-                FileMsg::Offer {
-                    name: name.clone(),
-                    size,
-                },
-            )?;
+            let offer = FileMsg::Offer {
+                name: name.clone(),
+                size,
+            };
             *task = Some(Task {
                 phase: Phase::Offered(file),
                 hash: Sha256::new(),
                 touched: Instant::now(),
                 view: View {
-                    peer,
+                    peer: peer.clone(),
                     id,
                     name,
                     size,
@@ -182,6 +225,7 @@ fn handle(
                     ..Default::default()
                 },
             });
+            send(&peer, id, offer)?;
             return Ok(None);
         }
         Command::Packet(peer, id, FileMsg::Offer { name, size }) => {
@@ -201,6 +245,7 @@ fn handle(
                     size,
                     active: true,
                     pending: true,
+                    received: true,
                     status: "收到文件请求".into(),
                     ..Default::default()
                 },
@@ -232,7 +277,7 @@ fn handle(
                 .is_some_and(|job| job.view.peer == peer && job.view.id == id)
             {
                 let _ = send(&peer, id, FileMsg::Stop("对方已拒绝或取消".into()));
-                return Ok(Some("已取消文件传输".into()));
+                return Ok(Some((Outcome::Stopped, "已取消文件传输".into())));
             }
             return Ok(None);
         }
@@ -246,7 +291,9 @@ fn handle(
     };
     job.touched = Instant::now();
     match (&mut job.phase, msg) {
-        (_, FileMsg::Stop(reason)) => return Ok(Some(format!("传输已停止：{reason}"))),
+        (_, FileMsg::Stop(reason)) => {
+            return Ok(Some((Outcome::Stopped, format!("传输已停止：{reason}"))));
+        }
         (Phase::Offered(_), FileMsg::Ready) => {
             let Phase::Offered(file) = std::mem::replace(&mut job.phase, Phase::AwaitSaved) else {
                 unreachable!()
@@ -282,10 +329,16 @@ fn handle(
             file.as_file().sync_all()?;
             file.persist_noclobber(&dest)?;
             let _ = send(&peer, id, FileMsg::Saved);
-            return Ok(Some(format!("文件已保存：{}", dest.display())));
+            return Ok(Some((
+                Outcome::Saved,
+                format!("文件已保存：{}", dest.display()),
+            )));
         }
         (Phase::AwaitSaved, FileMsg::Saved) => {
-            return Ok(Some(format!("{} 已保存 {}", peer, job.view.name)));
+            return Ok(Some((
+                Outcome::Saved,
+                format!("{} 已保存 {}", peer, job.view.name),
+            )));
         }
         _ => bail!("文件传输状态不匹配"),
     }

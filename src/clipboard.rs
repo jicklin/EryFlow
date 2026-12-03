@@ -15,7 +15,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const HISTORY_MAX: usize = 150;
 const HISTORY_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -31,7 +30,7 @@ pub struct History {
     pub entries: Vec<Entry>,
 }
 impl History {
-    pub fn record(&mut self, origin: String, clip: Arc<Clip>) {
+    pub fn record(&mut self, origin: String, clip: Arc<Clip>, limit: usize) {
         let mut pinned = false;
         self.entries.retain(|entry| {
             if entry.clip.kind == clip.kind && entry.clip.data == clip.data {
@@ -54,11 +53,12 @@ impl History {
                 pinned,
             },
         );
-        self.trim();
+        self.trim(limit);
     }
-    pub fn trim(&mut self) {
+    pub fn trim(&mut self, limit: usize) -> bool {
+        let original_len = self.entries.len();
         let mut bytes: usize = self.entries.iter().map(|entry| entry.clip.data.len()).sum();
-        while self.entries.len() > HISTORY_MAX || bytes > HISTORY_BYTES {
+        while self.entries.len() > limit || bytes > HISTORY_BYTES {
             let index = self
                 .entries
                 .iter()
@@ -66,15 +66,18 @@ impl History {
                 .unwrap_or(self.entries.len() - 1);
             bytes -= self.entries.remove(index).clip.data.len();
         }
+        self.entries.len() != original_len
     }
 }
 
 enum Job {
     Poll(ClipPolicy, bool),
     Copy(Arc<Clip>, Option<Weak<()>>),
+    QuickCopy(Arc<Clip>, u64),
 }
 
 pub enum Outcome {
+    QuickCopy(u64, Result<()>),
     Polled(Result<Option<Arc<Clip>>>),
     Notice(String),
 }
@@ -109,6 +112,10 @@ impl Worker {
                         Job::Poll(policy, history) => {
                             Some(Outcome::Polled(desktop.poll(&policy, history)))
                         }
+                        Job::QuickCopy(clip, generation) => Some(Outcome::QuickCopy(
+                            generation,
+                            desktop.copy(&clip, || true).map(|_| ()),
+                        )),
                         Job::Copy(clip, session) => {
                             let active = || {
                                 session
@@ -154,11 +161,17 @@ impl Worker {
     }
 
     pub fn copy(&self, clip: Arc<Clip>, session: Option<Weak<()>>) -> Result<()> {
+        self.submit(Job::Copy(clip, session))
+    }
+    pub fn quick_copy(&self, clip: Arc<Clip>, generation: u64) -> Result<()> {
+        self.submit(Job::QuickCopy(clip, generation))
+    }
+    fn submit(&self, job: Job) -> Result<()> {
         match self
             .jobs
             .as_ref()
             .context("剪贴板线程已关闭")?
-            .try_send(Job::Copy(clip, session))
+            .try_send(job)
         {
             Ok(()) => Ok(()),
             Err(mpsc::TrySendError::Full(_)) => anyhow::bail!("剪贴板正忙，请稍后重试"),
