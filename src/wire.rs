@@ -47,14 +47,58 @@ impl Clip {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Packet {
-    Hello { version: u16, name: String },
+    Hello {
+        version: u16,
+        name: String,
+    },
     Policy(ClipPolicy),
-    Clipboard { origin: String, clip: Arc<Clip> },
+    Clipboard {
+        origin: String,
+        clip: Arc<Clip>,
+    },
     ScreenRequest(bool),
     Screen(#[serde(with = "serde_bytes")] Vec<u8>),
     ScreenError(String),
     Audio(#[serde(with = "serde_bytes")] Vec<u8>),
     Ping,
+    Devices(Vec<String>),
+    File {
+        from: String,
+        to: String,
+        id: u64,
+        msg: FileMsg,
+    },
+}
+
+pub const CHUNK: usize = 256 * 1024;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub enum FileMsg {
+    Offer {
+        name: String,
+        size: u64,
+    },
+    Ready,
+    Chunk {
+        offset: u64,
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
+    Ack(u64),
+    End([u8; 32]),
+    Saved,
+    Stop(String),
+}
+
+impl FileMsg {
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::Offer { name, .. } => crate::file_clip::valid_name(name),
+            Self::Chunk { data, .. } => !data.is_empty() && data.len() <= CHUNK,
+            Self::Stop(reason) => reason.len() <= 512,
+            _ => true,
+        }
+    }
 }
 
 pub async fn read(reader: &mut (impl AsyncRead + Unpin)) -> Result<Packet> {

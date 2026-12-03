@@ -88,6 +88,7 @@ pub fn run() -> Result<()> {
 
 #[derive(PartialEq, Eq)]
 enum Page {
+    Files,
     Devices,
     Settings,
     Clipboard,
@@ -106,6 +107,10 @@ struct Active {
 }
 
 struct App {
+    file_target: String,
+    file_source: String,
+    file_folder: String,
+    folder_offer: Option<(String, u64)>,
     _lock: File,
     directory: PathBuf,
     settings: Settings,
@@ -153,6 +158,10 @@ impl App {
     ) -> Self {
         let (status_tx, status_rx) = mpsc::channel();
         let mut app = Self {
+            file_target: String::new(),
+            file_source: String::new(),
+            file_folder: String::new(),
+            folder_offer: None,
             _lock: lock,
             directory,
             settings,
@@ -479,6 +488,107 @@ impl App {
         if self.mirror_target.is_some() && self.mirror_time.elapsed() > Duration::from_secs(6) {
             self.mirror(None);
             self.report("未收到实时桌面画面，已恢复主机显示。");
+        }
+    }
+
+    fn files_page(&mut self, ui: &mut egui::Ui) {
+        use crate::transfer::Command;
+        heading(
+            ui,
+            "文件发送",
+            "文件只发往选定电脑，不写入剪贴板。对方确认后开始传输。",
+        );
+        let Some(active) = &self.active else {
+            ui.label("请先启动连接。");
+            return;
+        };
+        let network = &active.network;
+        let view = network.files.view();
+        let targets = network.file_targets();
+        let mut action = None;
+        if !view.active {
+            if !targets.contains(&self.file_target) {
+                self.file_target.clear();
+            }
+            egui::ComboBox::from_label("接收电脑")
+                .selected_text(if self.file_target.is_empty() {
+                    "请选择在线电脑"
+                } else {
+                    &self.file_target
+                })
+                .show_ui(ui, |ui| {
+                    for peer in &targets {
+                        ui.selectable_value(&mut self.file_target, peer.clone(), peer);
+                    }
+                });
+            if let Some(path) = ui.input(|input| {
+                input
+                    .raw
+                    .dropped_files
+                    .iter()
+                    .find_map(|file| file.path.clone())
+            }) {
+                self.file_source = path.display().to_string();
+            }
+            ui.label("将文件拖到此页，或输入文件路径");
+            ui.text_edit_singleline(&mut self.file_source);
+            if ui
+                .add_enabled(
+                    !self.file_target.is_empty() && !self.file_source.is_empty(),
+                    egui::Button::new("请求发送"),
+                )
+                .clicked()
+            {
+                action = Some(Command::Send(
+                    self.file_target.clone(),
+                    self.file_source.clone().into(),
+                ));
+            }
+        } else {
+            ui.label(format!(
+                "对端：{}　文件：{}　大小：{} 字节",
+                view.peer, view.name, view.size
+            ));
+            if view.pending {
+                if !self
+                    .folder_offer
+                    .as_ref()
+                    .is_some_and(|(peer, id)| peer == &view.peer && *id == view.id)
+                {
+                    self.file_folder = self.settings.default_receive_folder();
+                    self.folder_offer = Some((view.peer.clone(), view.id));
+                }
+                ui.label("本次保存目录（可临时修改，不覆盖同名文件）");
+                ui.text_edit_singleline(&mut self.file_folder);
+                if ui.button("接收并保存").clicked() {
+                    action = Some(Command::Accept(
+                        view.peer.clone(),
+                        view.id,
+                        self.file_folder.clone().into(),
+                    ));
+                }
+            } else {
+                ui.add(
+                    egui::ProgressBar::new((view.done as f64 / view.size.max(1) as f64) as f32)
+                        .show_percentage(),
+                );
+            }
+            if ui
+                .button(if view.pending {
+                    "拒绝"
+                } else {
+                    "取消传输"
+                })
+                .clicked()
+            {
+                action = Some(Command::Cancel(view.peer.clone(), view.id));
+            }
+        }
+        ui.label(view.status);
+        if let Some(action) = action
+            && let Err(error) = network.files.submit(action)
+        {
+            self.report(error.to_string());
         }
     }
 
@@ -829,7 +939,25 @@ impl App {
                     "文件按内容复制，不含文件夹。每条文件记录最多 8 MiB，同步还受各端大小限制。",
                 );
             });
+            ui.group(|ui| {
+                ui.strong("文件接收");
+                ui.label("本机默认保存目录（已有文件夹的绝对路径）");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.receive_folder)
+                        .desired_width(420.0)
+                        .hint_text("留空使用系统下载目录"),
+                );
+            });
             if ui.button("保存设置").clicked() {
+                let folder = std::path::Path::new(&self.settings.receive_folder);
+                if !self.settings.receive_folder.is_empty()
+                    && !(folder.is_absolute() && folder.is_dir())
+                {
+                    self.report(
+                        "默认保存目录无效，请填写已有文件夹的绝对路径，或留空使用系统下载目录。",
+                    );
+                    return;
+                }
                 match self.save() {
                     Ok(()) => self.report("设置已保存"),
                     Err(error) => self.report(format!("无法保存设置：{error:#}")),
@@ -1032,6 +1160,18 @@ impl eframe::App for App {
                     (Page::Devices, "设备与布局"),
                     (Page::Settings, "设置"),
                     (Page::Clipboard, "剪贴板历史"),
+                    (
+                        Page::Files,
+                        if self
+                            .active
+                            .as_ref()
+                            .is_some_and(|active| active.network.files.view().pending)
+                        {
+                            "文件发送 · 待接收"
+                        } else {
+                            "文件发送"
+                        },
+                    ),
                     (Page::Logs, "运行日志"),
                 ] {
                     if ui
@@ -1114,6 +1254,7 @@ impl eframe::App for App {
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.page {
                         Page::Devices => self.devices(ui),
+                        Page::Files => self.files_page(ui),
                         Page::Settings => self.settings_page(ui),
                         Page::Clipboard => self.clipboard_page(ui),
                         Page::Logs => {

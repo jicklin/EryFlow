@@ -1,7 +1,8 @@
 use crate::{
     config::{ClipPolicy, Role, Settings, normalize_pin},
     identity::{Identity, fingerprint},
-    wire::{self, Clip, Packet},
+    transfer::{Command, Transfers},
+    wire::{self, Clip, FileMsg, Packet},
 };
 use anyhow::{Context, Result, ensure};
 use rustls::pki_types::ServerName;
@@ -19,7 +20,7 @@ use tokio::{
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-const VERSION: u16 = 2;
+const VERSION: u16 = 3;
 const DEADLINE: Duration = Duration::from_secs(10);
 
 pub enum Event {
@@ -54,9 +55,12 @@ struct Session {
     media: Arc<Media>,
     capture: watch::Sender<bool>,
     active: Arc<Mutex<Option<String>>>,
+    devices: watch::Sender<Vec<String>>,
+    file_in: mpsc::SyncSender<Command>,
 }
 
 pub struct Network {
+    pub files: Transfers,
     session: Arc<Session>,
     pub events: mpsc::Receiver<Event>,
     pub capture: watch::Receiver<bool>,
@@ -94,7 +98,10 @@ impl Network {
         let (events_tx, events) = mpsc::sync_channel(24);
         let (stop, cancelled) = watch::channel(false);
         let (capture_tx, capture) = watch::channel(false);
+        let (file_in, requests) = mpsc::sync_channel(16);
         let session = Arc::new(Session {
+            devices: watch::channel(Vec::new()).0,
+            file_in: file_in.clone(),
             settings,
             links: Default::default(),
             events: events_tx,
@@ -102,6 +109,11 @@ impl Network {
             capture: capture_tx,
             active: Default::default(),
         });
+        let weak = Arc::downgrade(&session);
+        let files = Transfers::start(file_in, requests, move |to, id, msg| {
+            let session = weak.upgrade().context("连接已关闭")?;
+            session.send_file(&session.settings.name, to, id, msg)
+        })?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -126,6 +138,7 @@ impl Network {
             }
         });
         Ok(Self {
+            files,
             session,
             events,
             capture,
@@ -139,6 +152,16 @@ impl Network {
             self.session
                 .distribute(&self.session.settings.name, clip, None);
         }
+    }
+
+    pub fn file_targets(&self) -> Vec<String> {
+        self.session
+            .devices
+            .borrow()
+            .iter()
+            .filter(|name| *name != &self.session.settings.name)
+            .cloned()
+            .collect()
     }
 
     pub fn select_screen(&self, name: Option<String>) {
@@ -197,6 +220,35 @@ impl MediaSender {
 }
 
 impl Session {
+    fn send_file(&self, from: &str, to: &str, id: u64, msg: FileMsg) -> Result<()> {
+        let links = self.links.lock().unwrap();
+        let link = if self.settings.role == Role::Server {
+            links.get(to)
+        } else {
+            links.values().next()
+        }
+        .context("目标电脑未连接")?;
+        link.out
+            .try_send(Packet::File {
+                from: from.into(),
+                to: to.into(),
+                id,
+                msg,
+            })
+            .map_err(|_| anyhow::anyhow!("目标电脑正忙或已断开"))
+    }
+
+    fn update_devices(&self, links: &HashMap<String, Link>) {
+        if self.settings.role == Role::Server {
+            let mut names: Vec<_> = links
+                .keys()
+                .cloned()
+                .chain([self.settings.name.clone()])
+                .collect();
+            names.sort();
+            self.devices.send_replace(names);
+        }
+    }
     fn emit(&self, event: Event) {
         let _ = self.events.try_send(event);
     }
@@ -282,6 +334,7 @@ impl Session {
         let (media, mut media_out) = queue::channel(6);
         let (screen, mut screen_out) = watch::channel(None);
         let (screen_requested, mut screen_requests) = watch::channel(false);
+        let mut devices = self.devices.subscribe();
         {
             let active = self.active.lock().unwrap();
             let mut links = self.links.lock().unwrap();
@@ -301,6 +354,7 @@ impl Session {
                     policy: ClipPolicy::default(),
                 },
             );
+            self.update_devices(&links);
         }
         self.emit(Event::Connected(name.clone()));
         let (mut reader, mut writer) = tokio::io::split(stream);
@@ -317,6 +371,7 @@ impl Session {
                     biased;
                     Ok(()) = screen_requests.changed() => Packet::ScreenRequest(*screen_requests.borrow_and_update()),
                     _ = keepalive.tick() => Packet::Ping,
+                    Ok(()) = devices.changed(), if self.settings.role == Role::Server => Packet::Devices(devices.borrow_and_update().clone()),
                     Some(packet) = outgoing.recv() => packet,
                     Some(packet) = media_out.recv() => packet,
                     Ok(()) = screen_out.changed() => match screen_out.borrow_and_update().as_ref() {
@@ -332,9 +387,11 @@ impl Session {
         let mut links = self.links.lock().unwrap();
         if links.get(&name).is_some_and(|link| link.id == id) {
             links.remove(&name);
+            self.update_devices(&links);
         }
         drop(links);
         if self.settings.role == Role::Client {
+            self.devices.send_replace(Vec::new());
             self.capture.send_replace(false);
         }
         self.media.audio.remove(&name);
@@ -345,6 +402,38 @@ impl Session {
     fn receive(&self, name: &str, packet: Packet) -> Result<()> {
         let server = self.settings.role == Role::Server;
         match packet {
+            Packet::Devices(names) if !server => {
+                ensure!(
+                    names.len() <= 13 && names.iter().all(|name| crate::config::valid_name(name)),
+                    "设备列表无效"
+                );
+                self.devices.send_replace(names);
+            }
+            Packet::File { from, to, id, msg } => {
+                let from = if server { name.to_owned() } else { from };
+                ensure!(
+                    crate::config::valid_name(&from)
+                        && crate::config::valid_name(&to)
+                        && from != to
+                        && msg.valid(),
+                    "文件消息无效"
+                );
+                let terminal = matches!(msg, FileMsg::Stop(_));
+                let result = if to == self.settings.name {
+                    self.file_in
+                        .try_send(Command::Packet(from.clone(), id, msg))
+                        .map_err(|_| anyhow::anyhow!("接收端正忙"))
+                } else if server {
+                    self.send_file(&from, &to, id, msg)
+                } else {
+                    anyhow::bail!("文件目标不匹配")
+                };
+                if let Err(error) = result
+                    && !terminal
+                {
+                    let _ = self.send_file(&to, &from, id, FileMsg::Stop(error.to_string()));
+                }
+            }
             Packet::Policy(mut policy) => {
                 policy.max_kib = policy.max_kib.clamp(1, 8192);
                 if let Some(link) = self.links.lock().unwrap().get_mut(name) {

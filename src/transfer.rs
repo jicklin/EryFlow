@@ -1,0 +1,308 @@
+use crate::wire::{CHUNK, FileMsg};
+use anyhow::{Context, Result, bail, ensure};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    hash::BuildHasher,
+    io::{Read, Write},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tempfile::NamedTempFile;
+
+pub enum Command {
+    Send(String, PathBuf),
+    Accept(String, u64, PathBuf),
+    Cancel(String, u64),
+    Packet(String, u64, FileMsg),
+}
+
+#[derive(Clone, Default)]
+pub struct View {
+    pub peer: String,
+    pub id: u64,
+    pub name: String,
+    pub size: u64,
+    pub done: u64,
+    pub pending: bool,
+    pub active: bool,
+    pub status: String,
+}
+
+enum Phase {
+    Offered(File),
+    Sending(File),
+    Confirm,
+    Receiving(NamedTempFile, PathBuf),
+    AwaitSaved,
+}
+struct Task {
+    view: View,
+    phase: Phase,
+    hash: Sha256,
+    touched: Instant,
+}
+
+pub struct Transfers {
+    tx: mpsc::SyncSender<Command>,
+    view: Arc<Mutex<View>>,
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+impl Transfers {
+    pub fn start(
+        tx: mpsc::SyncSender<Command>,
+        rx: mpsc::Receiver<Command>,
+        send: impl Fn(&str, u64, FileMsg) -> Result<()> + Send + 'static,
+    ) -> Result<Self> {
+        let view = Arc::new(Mutex::new(View::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let shared = view.clone();
+        let worker = thread::Builder::new()
+            .name("file-transfer".into())
+            .spawn(move || {
+                let mut task: Option<Task> = None;
+                while !flag.load(Ordering::Acquire) {
+                    let command = match rx.recv_timeout(Duration::from_millis(150)) {
+                        Ok(command) => Some(command),
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(_) => break,
+                    };
+                    let expired = task
+                        .as_ref()
+                        .is_some_and(|job| job.touched.elapsed() >= Duration::from_secs(120));
+                    if command.is_none() && !expired {
+                        continue;
+                    }
+                    let result = if expired {
+                        Err(anyhow::anyhow!("传输超时，请重新发送"))
+                    } else {
+                        handle(&mut task, command.unwrap(), &send)
+                    };
+                    match result {
+                        Ok(Some(status)) => {
+                            task = None;
+                            *shared.lock().unwrap() = View {
+                                status,
+                                ..Default::default()
+                            };
+                        }
+                        Err(error) => {
+                            if let Some(job) = task.take() {
+                                let _ = send(
+                                    &job.view.peer,
+                                    job.view.id,
+                                    FileMsg::Stop("文件传输失败".into()),
+                                );
+                            }
+                            *shared.lock().unwrap() = View {
+                                status: format!("文件传输失败：{error:#}"),
+                                ..Default::default()
+                            };
+                        }
+                        Ok(None) => {
+                            if let Some(job) = &task {
+                                *shared.lock().unwrap() = job.view.clone();
+                            }
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            tx,
+            view,
+            stop,
+            worker: Some(worker),
+        })
+    }
+    pub fn view(&self) -> View {
+        self.view.lock().unwrap().clone()
+    }
+    pub fn submit(&self, cmd: Command) -> Result<()> {
+        self.tx
+            .try_send(cmd)
+            .map_err(|_| anyhow::anyhow!("文件服务正忙或已关闭"))
+    }
+}
+impl Drop for Transfers {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn handle(
+    task: &mut Option<Task>,
+    cmd: Command,
+    send: &impl Fn(&str, u64, FileMsg) -> Result<()>,
+) -> Result<Option<String>> {
+    let (peer, id, msg) = match cmd {
+        Command::Send(peer, path) => {
+            if task.is_some() {
+                return Ok(None);
+            }
+            ensure!(fs::symlink_metadata(&path)?.is_file(), "请选择普通文件");
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| crate::file_clip::valid_name(name))
+                .context("文件名无法跨平台使用")?
+                .to_owned();
+            let file = File::open(path)?;
+            let size = file.metadata()?.len();
+            let id = std::hash::RandomState::new().hash_one((&peer, &name, size));
+            send(
+                &peer,
+                id,
+                FileMsg::Offer {
+                    name: name.clone(),
+                    size,
+                },
+            )?;
+            *task = Some(Task {
+                phase: Phase::Offered(file),
+                hash: Sha256::new(),
+                touched: Instant::now(),
+                view: View {
+                    peer,
+                    id,
+                    name,
+                    size,
+                    active: true,
+                    status: "等待对方接收".into(),
+                    ..Default::default()
+                },
+            });
+            return Ok(None);
+        }
+        Command::Packet(peer, id, FileMsg::Offer { name, size }) => {
+            if task.is_some() {
+                let _ = send(&peer, id, FileMsg::Stop("对方正在处理其他文件".into()));
+                return Ok(None);
+            }
+            ensure!(crate::file_clip::valid_name(&name), "文件名无效");
+            *task = Some(Task {
+                phase: Phase::Confirm,
+                hash: Sha256::new(),
+                touched: Instant::now(),
+                view: View {
+                    peer,
+                    id,
+                    name,
+                    size,
+                    active: true,
+                    pending: true,
+                    status: "收到文件请求".into(),
+                    ..Default::default()
+                },
+            });
+            return Ok(None);
+        }
+        Command::Accept(peer, id, dir) => {
+            let Some(job) = task.as_mut().filter(|job| {
+                job.view.peer == peer && job.view.id == id && matches!(job.phase, Phase::Confirm)
+            }) else {
+                return Ok(None);
+            };
+            ensure!(
+                dir.is_absolute() && dir.is_dir(),
+                "请输入已有保存目录的绝对路径"
+            );
+            let dest = dir.join(&job.view.name);
+            ensure!(!dest.try_exists()?, "同名文件已存在，请换一个保存目录");
+            job.phase = Phase::Receiving(NamedTempFile::new_in(dir)?, dest);
+            job.view.pending = false;
+            job.view.status = "正在接收".into();
+            job.touched = Instant::now();
+            send(&peer, id, FileMsg::Ready)?;
+            return Ok(None);
+        }
+        Command::Cancel(peer, id) => {
+            if task
+                .as_ref()
+                .is_some_and(|job| job.view.peer == peer && job.view.id == id)
+            {
+                let _ = send(&peer, id, FileMsg::Stop("对方已拒绝或取消".into()));
+                return Ok(Some("已取消文件传输".into()));
+            }
+            return Ok(None);
+        }
+        Command::Packet(peer, id, msg) => (peer, id, msg),
+    };
+    let Some(job) = task
+        .as_mut()
+        .filter(|job| job.view.peer == peer && job.view.id == id)
+    else {
+        return Ok(None);
+    };
+    job.touched = Instant::now();
+    match (&mut job.phase, msg) {
+        (_, FileMsg::Stop(reason)) => return Ok(Some(format!("传输已停止：{reason}"))),
+        (Phase::Offered(_), FileMsg::Ready) => {
+            let Phase::Offered(file) = std::mem::replace(&mut job.phase, Phase::AwaitSaved) else {
+                unreachable!()
+            };
+            job.phase = Phase::Sending(file);
+            job.view.status = "正在发送".into();
+        }
+        (Phase::Sending(_), FileMsg::Ack(offset)) if offset == job.view.done => {}
+        (Phase::Receiving(file, _), FileMsg::Chunk { offset, data }) => {
+            ensure!(
+                offset == job.view.done
+                    && !data.is_empty()
+                    && data.len() <= CHUNK
+                    && data.len() as u64 <= job.view.size - offset,
+                "文件块大小或顺序错误"
+            );
+            file.write_all(&data)?;
+            job.hash.update(&data);
+            job.view.done += data.len() as u64;
+            send(&peer, id, FileMsg::Ack(job.view.done))?;
+            return Ok(None);
+        }
+        (Phase::Receiving(..), FileMsg::End(hash)) => {
+            ensure!(
+                job.view.done == job.view.size
+                    && <[u8; 32]>::from(job.hash.clone().finalize()) == hash,
+                "接收文件校验失败"
+            );
+            let Phase::Receiving(file, dest) = std::mem::replace(&mut job.phase, Phase::AwaitSaved)
+            else {
+                unreachable!()
+            };
+            file.as_file().sync_all()?;
+            file.persist_noclobber(&dest)?;
+            let _ = send(&peer, id, FileMsg::Saved);
+            return Ok(Some(format!("文件已保存：{}", dest.display())));
+        }
+        (Phase::AwaitSaved, FileMsg::Saved) => {
+            return Ok(Some(format!("{} 已保存 {}", peer, job.view.name)));
+        }
+        _ => bail!("文件传输状态不匹配"),
+    }
+    if let Phase::Sending(file) = &mut job.phase {
+        if job.view.done == job.view.size {
+            ensure!(file.read(&mut [0])? == 0, "发送期间文件大小发生变化");
+            job.phase = Phase::AwaitSaved;
+            job.view.status = "等待对方校验并保存".into();
+            send(&peer, id, FileMsg::End(job.hash.clone().finalize().into()))?;
+        } else {
+            let mut data = vec![0; (job.view.size - job.view.done).min(CHUNK as u64) as usize];
+            file.read_exact(&mut data)?;
+            job.hash.update(&data);
+            let offset = job.view.done;
+            job.view.done += data.len() as u64;
+            send(&peer, id, FileMsg::Chunk { offset, data })?;
+        }
+    }
+    Ok(None)
+}

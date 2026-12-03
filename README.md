@@ -23,7 +23,11 @@ EryFlow 是 Windows 和 macOS 的 Rust 原生桌面应用，不使用 Electron�
 - **文件和视频**：在「设置 → 剪贴板」勾选「允许记录和同步文件（含视频）」，再从资源管理器或 Finder 复制文件。历史可按文件名搜索，还原的是复制当时的文件内容，不依赖原始路径。从历史复制或接收后，请在 EryFlow 运行期间粘贴到目标文件夹。每次最多 128 个普通文件，合计最多 8 MiB（含文件名等开销），不支持文件夹或符号链接。跨设备使用时，请将主机和客户端一起升级、开启文件与局域网同步，并按需调高每条同步大小（默认 512 KiB）；发送端、中继主机和接收端的限制都必须满足。
 - **系统权限与冲突**：macOS 在「系统设置 → 隐私与安全性」中授权内置 Deskflow Core 的辅助功能（主机还可能需要输入监控）；客户端启用实时桌面或声音时，为 `EryFlow` 授予屏幕与系统音频录制。按系统提示重启应用。Windows 不控制 UAC 安全桌面、锁屏或更高权限窗口；如果电脑已在运行 Deskflow，请先停止原来的连接和服务（无需卸载），再启动 EryFlow 的键鼠连接。
 
-剪贴板文件读取、接收后的文件还原和历史保存都在后台执行。从历史点击「复制」后，请等到提示「已复制」再粘贴。同步仍按整条记录发送，不是流式大文件传输。
+剪贴板文件读取、接收后的文件还原和历史保存都在后台执行。从历史点击「复制」后，请等到提示「已复制」再粘贴。剪贴板仍按整条记录发送，超过 8 MiB 的文件不加入历史，也不会自动发送。
+
+**单独发送大文件**：将主机和所有客户端升级到同一版本并连接。在「文件发送」选择在线接收电脑，拖入一个普通文件（或输入路径），点击「请求发送」。对方在「文件发送 · 待接收」查看来源和大小，确认保存目录后点击「接收并保存」。不需要打开剪贴板同步。客户端之间经已配对主机定向中继，不广播文件；主机可以读取中继内容。文件分块传输，校验 SHA-256 后保存，不覆盖同名文件。每台电脑同时处理一个收发任务，可以拒绝或取消；中断后需重新发送。
+
+接收端可在「设置 → 文件接收」填写已有文件夹的绝对路径，再点「保存设置」。留空使用系统下载目录。这个设置仅对本机生效，重启后保留；接收时改动「本次保存目录」只影响当前文件。
 
 ## 从源码打包
 
@@ -31,6 +35,7 @@ EryFlow 是 Windows 和 macOS 的 Rust 原生桌面应用，不使用 Electron�
 
 - Windows（PowerShell，安装 Windows SDK、Visual Studio C++ Build Tools 和 Rust MSVC 工具链）：`pwsh -File scripts/package-windows.ps1`。可选 `-Architecture arm64`、`-EngineArchive <官方便携 ZIP>` 和 `-RuntimeDirectory <对应架构的 VC143 CRT 目录>`。结果在 `dist/EryFlow-windows-x64.zip` 或 `dist/EryFlow-windows-arm64.zip`。
 - macOS（Xcode Command Line Tools、目标架构 Rust 标准库）：`bash scripts/package-macos.sh arm64` 或 `bash scripts/package-macos.sh x86_64`。`ERYFLOW_ENGINE_DMG` 可指向已下载的官方 DMG，`ERYFLOW_CODESIGN_IDENTITY` 可指定 Developer ID；默认本地临时签名，跨电脑分发前应做 Developer ID 签名和公证。结果在 `dist/`。
+- Mac 本机试用、不压缩：运行 `bash scripts/package-macos.sh --no-zip`，自动选择当前架构，生成 `dist/EryFlow-macos-<架构>/EryFlow.app`，不修改已有 ZIP。两种模式都会显示引擎准备、引擎复制、Rust 编译、组装签名和输出各阶段的耗时。
 - 开发检查：`cargo check --locked`。调试时可通过 `ERYFLOW_ENGINE` 指向解包后的引擎绝对路径；Windows 同目录需有 `settings/Deskflow.conf` 使引擎处于便携模式。`ERYFLOW_DATA_DIR` 可指定独立数据目录。
 
 见 `THIRD_PARTY.md` 了解键鼠引擎的版本、源代码和许可证。

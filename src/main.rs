@@ -9,6 +9,7 @@ mod file_clip;
 mod identity;
 mod network;
 mod screen;
+mod transfer;
 mod wire;
 
 fn main() -> anyhow::Result<()> {

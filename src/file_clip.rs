@@ -4,7 +4,7 @@ use std::{fs, io::Read, path::PathBuf};
 
 const MAX_FILES: usize = 128;
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     let stem = name
         .split('.')
         .next()

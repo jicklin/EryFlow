@@ -67,6 +67,7 @@ pub struct Settings {
     pub volume: f32,
     pub clip: ClipPolicy,
     pub history: bool,
+    pub receive_folder: String,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -87,11 +88,22 @@ impl Default for Settings {
             volume: 0.8,
             clip: ClipPolicy::default(),
             history: true,
+            receive_folder: String::new(),
         }
     }
 }
 
 impl Settings {
+    pub fn default_receive_folder(&self) -> String {
+        if self.receive_folder.is_empty() {
+            directories::UserDirs::new()
+                .and_then(|dirs| dirs.download_dir().map(|path| path.display().to_string()))
+                .unwrap_or_default()
+        } else {
+            self.receive_folder.clone()
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             valid_name(&self.name),
@@ -197,7 +209,7 @@ pub fn normalize_pin(value: &str) -> Option<String> {
         .then(|| value.to_ascii_lowercase())
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 63
         && name.as_bytes()[0].is_ascii_alphanumeric()
