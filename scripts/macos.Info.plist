@@ -12,6 +12,7 @@
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSAudioCaptureUsageDescription</key><string>将此电脑的系统音频发送给已配对的 EryFlow 主机。</string>
-  <key>NSLocalNetworkUsageDescription</key><string>与已配对的 EryFlow 设备共享键鼠、桌面、系统音频和剪贴板。</string>
+  <key>NSLocalNetworkUsageDescription</key><string>发现附近的 EryFlow 电脑并与已配对的设备共享键鼠、文件、桌面、系统音频和剪贴板。</string>
+  <key>NSBonjourServices</key><array><string>_eryflow._tcp</string></array>
 </dict>
 </plist>

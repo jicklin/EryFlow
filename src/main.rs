@@ -5,6 +5,7 @@ mod audio;
 mod clipboard;
 mod config;
 mod deskflow;
+mod discovery;
 mod file_clip;
 mod identity;
 mod network;

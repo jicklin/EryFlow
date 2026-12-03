@@ -51,6 +51,8 @@ impl Default for ClipPolicy {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub discovery: bool,
+    pub follow_discovered_host: bool,
     pub role: Role,
     pub name: String,
     pub host: String,
@@ -72,6 +74,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            discovery: true,
+            follow_discovered_host: false,
             role: Role::Server,
             name: machine_name(),
             host: String::new(),

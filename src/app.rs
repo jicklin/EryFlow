@@ -107,6 +107,10 @@ struct Active {
 }
 
 struct App {
+    radar_selection: Option<String>,
+    discovery: Option<crate::discovery::Discovery>,
+    review_device: Option<(crate::discovery::Device, std::net::Ipv4Addr)>,
+    lan_addresses: std::io::Result<Vec<(String, std::net::Ipv4Addr)>>,
     file_target: String,
     file_source: String,
     file_folder: String,
@@ -158,6 +162,10 @@ impl App {
     ) -> Self {
         let (status_tx, status_rx) = mpsc::channel();
         let mut app = Self {
+            radar_selection: None,
+            discovery: None,
+            review_device: None,
+            lan_addresses: lan_addresses(),
             file_target: String::new(),
             file_source: String::new(),
             file_folder: String::new(),
@@ -192,6 +200,7 @@ impl App {
             selected: 0,
             clear_history: false,
         };
+        app.configure_discovery();
         match Worker::start() {
             Ok(desktop) => app.desktop = Some(desktop),
             Err(error) => app.report(format!("无法打开系统剪贴板：{error:#}")),
@@ -224,6 +233,12 @@ impl App {
     }
 
     fn start(&mut self) -> Result<()> {
+        if self.settings.discovery
+            && let Some(discovery) = &mut self.discovery
+        {
+            discovery.poll();
+            discovery.refresh_target(&mut self.settings);
+        }
         self.settings.validate()?;
         self.save()?;
         let settings = self.settings.clone();
@@ -267,8 +282,29 @@ impl App {
         Ok(())
     }
 
-    fn save(&self) -> Result<()> {
-        config::save(&self.directory.join("settings.json"), &self.settings)
+    fn save(&mut self) -> Result<()> {
+        config::save(&self.directory.join("settings.json"), &self.settings)?;
+        self.configure_discovery();
+        Ok(())
+    }
+
+    fn configure_discovery(&mut self) {
+        self.radar_selection = None;
+        self.review_device = None;
+        if !self.settings.discovery {
+            self.discovery = None;
+            return;
+        }
+        let result = if let Some(discovery) = &mut self.discovery {
+            discovery.announce(&self.settings)
+        } else {
+            crate::discovery::Discovery::start(&self.settings, &self.identity.pin)
+                .map(|service| self.discovery = Some(service))
+        };
+        if let Err(error) = result {
+            self.discovery = None;
+            self.report(format!("附近设备发现不可用，可手动连接：{error:#}"));
+        }
     }
 
     fn stop(&mut self) {
@@ -292,6 +328,9 @@ impl App {
     }
 
     fn tick(&mut self, ctx: &Gui) {
+        if let Some(discovery) = &mut self.discovery {
+            discovery.poll();
+        }
         let mut pending_logs = Vec::new();
         let mut events = Vec::new();
         let mut exited = false;
@@ -664,8 +703,176 @@ impl App {
         }
     }
 
+    fn nearby_devices(&mut self, ui: &mut egui::Ui) {
+        ui.group(|ui| {
+            ui.strong("附近的 EryFlow 设备");
+            let Some(discovery) = &self.discovery else {
+                ui.weak("自动发现未启用或不可用，可在设置中启用或手动配对。");
+                return;
+            };
+            if self
+                .radar_selection
+                .as_ref()
+                .is_some_and(|key| !discovery.devices.contains_key(key))
+            {
+                self.radar_selection = None;
+                self.review_device = None;
+            }
+            let old_selection = self.radar_selection.clone();
+            discovery_radar(ui, &discovery.devices, &mut self.radar_selection);
+            if !discovery.devices.is_empty() {
+                egui::ComboBox::from_label("设备列表")
+                    .selected_text(
+                        self.radar_selection
+                            .as_ref()
+                            .and_then(|key| discovery.devices.get(key))
+                            .map_or("点击光点或选择设备", |device| device.name.as_str()),
+                    )
+                    .show_ui(ui, |ui| {
+                        for (key, device) in &discovery.devices {
+                            ui.selectable_value(
+                                &mut self.radar_selection,
+                                Some(key.clone()),
+                                format!("{} · {}", device.name, device.addresses[0]),
+                            );
+                        }
+                    });
+            }
+            if self.radar_selection != old_selection {
+                self.review_device = None;
+            }
+            if discovery.devices.is_empty() {
+                ui.weak("正在查找同一局域网内的设备… 也可以手动配对。");
+            }
+            if let Some(device) = self
+                .radar_selection
+                .as_ref()
+                .and_then(|key| discovery.devices.get(key))
+            {
+                let is_server = device.role == Role::Server;
+                ui.label(format!(
+                    "{} · {}",
+                    device.name,
+                    if is_server { "主机" } else { "客户端" }
+                ));
+                for ip in &device.addresses {
+                    ui.horizontal(|ui| {
+                        ui.monospace(format!("{ip}:{}", device.data_port));
+                        let paired = if is_server {
+                            config::normalize_pin(&self.settings.server_fingerprint).as_ref()
+                                == Some(&device.pin)
+                        } else {
+                            self.settings.peers.iter().any(|peer| {
+                                config::normalize_pin(&peer.fingerprint).as_ref()
+                                    == Some(&device.pin)
+                            })
+                        };
+                        if ui
+                            .add_enabled(
+                                self.active.is_none()
+                                    && device.role != self.settings.role
+                                    && (is_server || !paired),
+                                egui::Button::new(if paired {
+                                    if is_server {
+                                        "使用此地址"
+                                    } else {
+                                        "已添加"
+                                    }
+                                } else {
+                                    "核对指纹"
+                                }),
+                            )
+                            .clicked()
+                        {
+                            self.review_device = Some((device.clone(), *ip));
+                        }
+                    });
+                }
+            }
+        });
+        let Some((device, addr)) = self.review_device.clone() else {
+            return;
+        };
+        if self.active.is_some() || self.settings.role == device.role {
+            self.review_device = None;
+            return;
+        }
+        ui.group(|ui| {
+            ui.strong(format!("核对 {} 的 SHA-256 指纹", device.name));
+            ui.monospace(&device.pin);
+            ui.label("请与对方电脑上复制的完整指纹逐字核对。发现广播本身不能证明设备身份。");
+            if device.role == Role::Server
+                && !self.settings.server_fingerprint.is_empty()
+                && config::normalize_pin(&self.settings.server_fingerprint).as_ref()
+                    != Some(&device.pin)
+            {
+                ui.label("注意：确认将替换原主机指纹。");
+            }
+            if ui.button("已核对，使用此设备").clicked() {
+                if device.role == Role::Server {
+                    self.settings.host = addr.to_string();
+                    self.settings.input_port = device.input_port;
+                    self.settings.data_port = device.data_port;
+                    self.settings.server_fingerprint = device.pin;
+                    self.settings.follow_discovered_host = true;
+                    self.report("主机配置已填入。请在主机添加本机，再启动连接。");
+                } else if self.settings.peers.len() < 12
+                    && !self.settings.name.eq_ignore_ascii_case(&device.name)
+                    && !self.settings.peers.iter().any(|peer| {
+                        peer.name.eq_ignore_ascii_case(&device.name)
+                            || config::normalize_pin(&peer.fingerprint).as_ref()
+                                == Some(&device.pin)
+                    })
+                {
+                    let (x, y) = self.settings.next_position();
+                    self.settings.peers.push(Peer {
+                        name: device.name,
+                        fingerprint: device.pin,
+                        x,
+                        y,
+                    });
+                    self.report("已添加客户端。可调整屏幕位置，再启动连接。");
+                } else {
+                    self.report("无法添加：设备名或指纹重复，或已达到设备数量上限。");
+                }
+                self.review_device = None;
+            }
+            if ui.button("取消").clicked() {
+                self.review_device = None;
+            }
+        });
+    }
+
     fn devices(&mut self, ui: &mut egui::Ui) {
         heading(ui, "设备与布局", "排列设备，然后把鼠标移到相邻屏幕边缘。");
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.strong("本机局域网 IPv4");
+                if ui.small_button("刷新").clicked() {
+                    self.lan_addresses = lan_addresses();
+                }
+            });
+            match &self.lan_addresses {
+                Ok(addresses) if addresses.is_empty() => {
+                    ui.label("未找到可用的 IPv4，请连接 Wi-Fi 或有线网络后刷新。");
+                }
+                Err(error) => {
+                    ui.label(format!("无法读取网卡地址：{error}"));
+                }
+                Ok(addresses) => {
+                    for (interface, ip) in addresses {
+                        ui.horizontal(|ui| {
+                            ui.monospace(ip.to_string());
+                            if ui.small_button("复制").clicked() {
+                                ui.ctx().copy_text(ip.to_string());
+                            }
+                            ui.weak(interface);
+                        });
+                    }
+                    ui.weak("配对时，在客户端填写与它处于同一局域网的主机地址。");
+                }
+            }
+        });
         ui.horizontal(|ui| {
             ui.label("本机指纹");
             ui.label(
@@ -681,6 +888,7 @@ impl App {
                 self.note = "已复制本机 SHA-256 指纹".into();
             }
         });
+        self.nearby_devices(ui);
         ui.add_space(10.0);
         if self.settings.role == Role::Client {
             ui.label(format!(
@@ -839,6 +1047,16 @@ impl App {
         ui.add_enabled_ui(self.active.is_none(), |ui| {
             ui.group(|ui| {
                 ui.strong("连接模式");
+                ui.checkbox(
+                    &mut self.settings.discovery,
+                    "局域网自动发现（公布本机并查找附近设备）",
+                );
+                if self.settings.role == Role::Client {
+                    ui.checkbox(
+                        &mut self.settings.follow_discovered_host,
+                        "启动连接时按已配对指纹更新主机地址和端口",
+                    );
+                }
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.settings.role, Role::Server, "主机 / Server");
                     ui.selectable_value(&mut self.settings.role, Role::Client, "客户端 / Client");
@@ -1277,6 +1495,109 @@ impl eframe::App for App {
             Duration::from_millis(200)
         });
     }
+}
+
+fn discovery_radar(
+    ui: &mut egui::Ui,
+    devices: &std::collections::BTreeMap<String, crate::discovery::Device>,
+    selection: &mut Option<String>,
+) {
+    use std::f32::consts::TAU;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 206.0), egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let painter = ui.painter_at(rect);
+    let center = rect.center();
+    let radius = (rect.width() * 0.46).min(92.0);
+    let sweep = (ui.input(|input| input.time) % 6.0) as f32 * TAU / 6.0;
+    let grid = Color32::from_rgb(32, 77, 78);
+    painter.rect_filled(rect, 8.0, Color32::from_rgb(9, 25, 33));
+    for scale in [0.32, 0.65, 1.0] {
+        painter.circle_stroke(center, radius * scale, (1.0, grid));
+    }
+    for tick in 0..32 {
+        let unit = Vec2::angled(TAU * tick as f32 / 32.0);
+        let inner = if tick % 8 == 0 { 0.1 } else { 0.97 };
+        painter.line_segment(
+            [center + unit * radius * inner, center + unit * radius],
+            (1.0, grid),
+        );
+    }
+    for step in 0..16 {
+        let angle = sweep - step as f32 * 0.035;
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                center,
+                center + Vec2::angled(angle) * radius,
+                center + Vec2::angled(angle - 0.035) * radius,
+            ],
+            Color32::from_rgba_unmultiplied(53, 216, 185, 32 - step * 2),
+            egui::Stroke::NONE,
+        ));
+    }
+    painter.line_segment(
+        [center, center + Vec2::angled(sweep) * radius],
+        (1.5, ACCENT),
+    );
+    painter.circle_filled(center, 4.0, ACCENT);
+    painter.text(
+        center + vec2(0.0, 8.0),
+        egui::Align2::CENTER_TOP,
+        "本机",
+        egui::FontId::proportional(12.0),
+        ACCENT,
+    );
+    painter.text(
+        rect.left_top() + vec2(10.0, 8.0),
+        egui::Align2::LEFT_TOP,
+        format!("扫描中 · {} 台", devices.len()),
+        egui::FontId::proportional(12.0),
+        MUTED,
+    );
+    for (index, (key, device)) in devices.iter().enumerate() {
+        let angle = index as f32 * 2.39996 - 0.8;
+        let point = center + Vec2::angled(angle) * radius * (0.52 + (index % 3) as f32 * 0.16);
+        let color = if device.role == Role::Server {
+            ACCENT
+        } else {
+            Color32::from_rgb(122, 185, 255)
+        };
+        let response = ui
+            .interact(
+                egui::Rect::from_center_size(point, vec2(22.0, 22.0)),
+                ui.id().with(("radar-node", key)),
+                egui::Sense::click(),
+            )
+            .on_hover_text(&device.name);
+        if response.clicked() {
+            *selection = Some(key.clone());
+        }
+        let selected = selection.as_ref() == Some(key);
+        let glow = 1.0 - (sweep - angle).rem_euclid(TAU) / TAU;
+        painter.circle_filled(point, 6.0 + glow * 3.0, color.gamma_multiply(0.18));
+        painter.circle_filled(point, 3.5, color);
+        if selected || response.hovered() || response.has_focus() {
+            painter.circle_stroke(point, 10.0, (1.5, color));
+        }
+    }
+    ui.ctx().request_repaint_after(Duration::from_millis(50));
+}
+
+fn lan_addresses() -> std::io::Result<Vec<(String, std::net::Ipv4Addr)>> {
+    let mut addresses: Vec<_> = if_addrs::get_if_addrs()?
+        .into_iter()
+        .filter_map(|interface| {
+            let std::net::IpAddr::V4(ip) = interface.ip() else {
+                return None;
+            };
+            (!ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast())
+                .then_some((interface.name, ip))
+        })
+        .collect();
+    addresses.sort_by_key(|(_, ip)| (!ip.is_private(), ip.is_link_local(), *ip));
+    addresses.dedup_by_key(|(_, ip)| *ip);
+    Ok(addresses)
 }
 
 fn heading(ui: &mut egui::Ui, title: &str, subtitle: &str) {
