@@ -73,7 +73,10 @@ pub fn run() -> Result<()> {
         };
     history.entries.retain(|entry| entry.clip.valid());
     settings.history_limit = settings.history_limit.clamp(1, config::HISTORY_LIMIT_MAX);
-    let trimmed = history.trim(settings.history_limit);
+    settings.history_capacity_mib = settings
+        .history_capacity_mib
+        .clamp(1, config::HISTORY_CAPACITY_MIB_MAX);
+    let trimmed = history.trim(settings.history_limit, settings.history_capacity_bytes());
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title("EryFlow")
@@ -148,6 +151,7 @@ struct App {
     #[cfg(any(windows, target_os = "macos"))]
     tray: Option<crate::tray::Tray>,
     applied_history_limit: usize,
+    applied_history_capacity: Option<usize>,
     file_records: Vec<crate::transfer::Record>,
     file_filter: Option<bool>,
     confirm_clear_files: bool,
@@ -241,6 +245,7 @@ impl App {
             #[cfg(any(windows, target_os = "macos"))]
             tray: None,
             applied_history_limit: settings.history_limit,
+            applied_history_capacity: settings.history_capacity_bytes(),
             file_records: Vec::new(),
             file_filter: None,
             confirm_clear_files: false,
@@ -385,7 +390,11 @@ impl App {
             self.settings.pet_dog,
         );
         self.applied_history_limit = self.settings.history_limit;
-        if self.history.trim(self.applied_history_limit) {
+        self.applied_history_capacity = self.settings.history_capacity_bytes();
+        if self
+            .history
+            .trim(self.applied_history_limit, self.applied_history_capacity)
+        {
             self.flush_history();
         }
         self.configure_discovery();
@@ -643,9 +652,14 @@ impl App {
                     self.report(format!("{name}：{error}"));
                 }
                 Event::Clipboard(origin, clip) => {
-                    if self.settings.history {
-                        self.history
-                            .record(origin, clip.clone(), self.applied_history_limit);
+                    if self.settings.history
+                        && self.history.record(
+                            origin,
+                            clip.clone(),
+                            self.applied_history_limit,
+                            self.applied_history_capacity,
+                        )
+                    {
                         self.history_dirty = Some(Instant::now());
                     }
                     if let Some(active) = &self.active
@@ -683,12 +697,15 @@ impl App {
                         Ok(Some(clip))
                             if clip.kind != ClipKind::Files || self.settings.clip.files =>
                         {
-                            if history && self.settings.history {
-                                self.history.record(
+                            if history
+                                && self.settings.history
+                                && self.history.record(
                                     self.settings.name.clone(),
                                     clip.clone(),
                                     self.applied_history_limit,
-                                );
+                                    self.applied_history_capacity,
+                                )
+                            {
                                 self.history_dirty = Some(Instant::now());
                             }
                             if let Some(active) = &self.active
@@ -1884,7 +1901,17 @@ impl App {
                             .suffix(" 条"),
                     );
                 });
-                ui.weak("调低并保存会删除超出的旧记录，优先保留置顶项；总容量仍限 32 MiB。");
+                ui.horizontal(|ui| {
+                    ui.label("历史总容量");
+                    ui.checkbox(&mut self.settings.history_capacity_unlimited, "不限总容量");
+                    ui.add_enabled(
+                        !self.settings.history_capacity_unlimited,
+                        egui::DragValue::new(&mut self.settings.history_capacity_mib)
+                            .range(1..=config::HISTORY_CAPACITY_MIB_MAX)
+                            .suffix(" MiB"),
+                    );
+                });
+                ui.weak("不限总容量时仍按条数保留，历史可能占用更多内存和磁盘。设限时按内容大小计算，超出上限优先淘汰未置顶的旧记录。");
                 ui.checkbox(
                     &mut self.settings.clip.files,
                     "允许记录和同步文件（含视频）",
@@ -2253,7 +2280,8 @@ impl App {
                     )
                 })
                 .unwrap_or_else(|_| "无效的文件记录".into()),
-            ClipKind::Text | ClipKind::Html => String::from_utf8_lossy(&entry.clip.data)
+            ClipKind::Html => crate::html_text::summary(&String::from_utf8_lossy(&entry.clip.data)),
+            ClipKind::Text => String::from_utf8_lossy(&entry.clip.data)
                 .split_whitespace()
                 .flat_map(|word| word.chars().chain([' ']))
                 .take(94)

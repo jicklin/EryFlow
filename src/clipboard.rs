@@ -15,8 +15,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const HISTORY_BYTES: usize = 32 * 1024 * 1024;
-
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Entry {
     pub clip: Arc<Clip>,
@@ -30,7 +28,16 @@ pub struct History {
     pub entries: Vec<Entry>,
 }
 impl History {
-    pub fn record(&mut self, origin: String, clip: Arc<Clip>, limit: usize) {
+    pub fn record(
+        &mut self,
+        origin: String,
+        clip: Arc<Clip>,
+        limit: usize,
+        capacity: Option<usize>,
+    ) -> bool {
+        if capacity.is_some_and(|capacity| clip.data.len() > capacity) {
+            return false;
+        }
         let mut pinned = false;
         self.entries.retain(|entry| {
             if entry.clip.kind == clip.kind && entry.clip.data == clip.data {
@@ -53,20 +60,78 @@ impl History {
                 pinned,
             },
         );
-        self.trim(limit);
+        self.trim(limit, capacity);
+        true
     }
-    pub fn trim(&mut self, limit: usize) -> bool {
+    pub fn trim(&mut self, limit: usize, capacity: Option<usize>) -> bool {
         let original_len = self.entries.len();
-        let mut bytes: usize = self.entries.iter().map(|entry| entry.clip.data.len()).sum();
-        while self.entries.len() > limit || bytes > HISTORY_BYTES {
+        let mut bytes = capacity.map(|_| {
+            self.entries
+                .iter()
+                .map(|entry| entry.clip.data.len())
+                .sum::<usize>()
+        });
+        while self.entries.len() > limit
+            || bytes
+                .zip(capacity)
+                .is_some_and(|(bytes, capacity)| bytes > capacity)
+        {
             let index = self
                 .entries
                 .iter()
                 .rposition(|entry| !entry.pinned)
                 .unwrap_or(self.entries.len() - 1);
-            bytes -= self.entries.remove(index).clip.data.len();
+            let removed_bytes = self.entries.remove(index).clip.data.len();
+            if let Some(bytes) = &mut bytes {
+                *bytes -= removed_bytes;
+            }
         }
         self.entries.len() != original_len
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(content: &[u8]) -> Arc<Clip> {
+        Arc::new(Clip {
+            kind: ClipKind::Text,
+            data: content.to_vec(),
+        })
+    }
+
+    #[test]
+    fn history_capacity_evicts_oldest_unpinned_first() {
+        let mut history = History::default();
+        history.record("local".into(), text(b"pin"), 10, Some(12));
+        history.entries[0].pinned = true;
+        history.record("local".into(), text(b"old"), 10, Some(12));
+        history.record("peer".into(), text(b"new"), 10, Some(12));
+
+        assert!(history.trim(10, Some(6)));
+        assert_eq!(history.entries.len(), 2);
+        assert_eq!(history.entries[0].clip.data, b"new");
+        assert!(history.entries[1].pinned);
+        assert!(!history.record("local".into(), text(b"oversized"), 10, Some(6)));
+        assert_eq!(history.entries.len(), 2);
+
+        assert!(history.trim(1, Some(6)));
+        assert!(history.entries[0].pinned);
+        assert!(history.trim(1, Some(2)));
+        assert!(history.entries.is_empty());
+    }
+
+    #[test]
+    fn unlimited_capacity_still_respects_record_count() {
+        let mut history = History::default();
+        assert!(history.record("local".into(), text(b"old"), 2, Some(3)));
+        assert!(history.record("local".into(), text(b"larger than the old limit"), 2, None));
+        assert_eq!(history.entries.len(), 2);
+
+        assert!(history.record("peer".into(), text(b"new"), 2, None));
+        assert_eq!(history.entries.len(), 2);
+        assert_eq!(history.entries[1].clip.data, b"larger than the old limit");
     }
 }
 

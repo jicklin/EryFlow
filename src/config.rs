@@ -49,6 +49,7 @@ impl Default for ClipPolicy {
 }
 
 pub const HISTORY_LIMIT_MAX: usize = 1000;
+pub const HISTORY_CAPACITY_MIB_MAX: usize = 128;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -73,6 +74,8 @@ pub struct Settings {
     pub clip: ClipPolicy,
     pub history: bool,
     pub history_limit: usize,
+    pub history_capacity_mib: usize,
+    pub history_capacity_unlimited: bool,
     pub clipboard_shortcut: String,
     pub locate_pointer: bool,
     pub desktop_pet: bool,
@@ -103,6 +106,8 @@ impl Default for Settings {
             clip: ClipPolicy::default(),
             history: true,
             history_limit: 150,
+            history_capacity_mib: 32,
+            history_capacity_unlimited: false,
             clipboard_shortcut: "Ctrl+Shift+V".into(),
             locate_pointer: true,
             desktop_pet: false,
@@ -114,6 +119,11 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn history_capacity_bytes(&self) -> Option<usize> {
+        (!self.history_capacity_unlimited)
+            .then(|| self.history_capacity_mib.clamp(1, HISTORY_CAPACITY_MIB_MAX) * 1024 * 1024)
+    }
+
     pub fn default_receive_folder(&self) -> String {
         if self.receive_folder.is_empty() {
             directories::UserDirs::new()
