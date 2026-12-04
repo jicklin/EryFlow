@@ -28,7 +28,7 @@ EryFlow 让 Windows 10/11 和 macOS 13+ 电脑共用一套键鼠：在一台电�
 
 ## 快速上手
 
-在剪贴板历史页或快捷面板中，把鼠标停在条目标题上即可预览，不必先复制。图片显示等比例缩略图和原始尺寸；HTML 显示可读正文，文件记录显示文件名和大小。
+剪贴板历史页和快捷面板会在图片条目中直接显示等比例小图。把鼠标停在条目上可看更大的图片和原始尺寸，或预览 HTML 正文、文件名和大小，无需先复制。
 
 Apple Silicon（M 系列）Mac 用户可下载 1.0 安装包，解压后将 `EryFlow.app` 拖入「应用程序」。[下载 macOS arm64 版](https://github.com/jicklin/EryFlow/releases/download/1.0/EryFlow-macos-arm64.zip)
 

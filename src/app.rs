@@ -139,6 +139,7 @@ struct Active {
 
 struct App {
     hover_preview: crate::clip_preview::HoverPreview,
+    list_thumbnails: crate::clip_preview::ListThumbnails,
     #[cfg(any(windows, target_os = "macos"))]
     pet: crate::pet::Pet,
     pair_inbox: VecDeque<crate::network::PairRequest>,
@@ -227,6 +228,7 @@ impl App {
             config::load::<Vec<crate::transfer::Record>>(&directory.join("file-transfers.json"));
         let mut app = Self {
             hover_preview: Default::default(),
+            list_thumbnails: Default::default(),
             #[cfg(any(windows, target_os = "macos"))]
             pet: crate::pet::Pet::new(
                 settings.desktop_pet,
@@ -2081,7 +2083,7 @@ impl App {
                     });
                     return;
                 }
-                let row_height = 31.0;
+                let row_height = 44.0;
                 let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
                 if down || up {
                     let stride = row_height + ui.spacing().item_spacing.y;
@@ -2094,18 +2096,28 @@ impl App {
                     for row in rows {
                         let index = indices[row];
                         let entry = &self.history.entries[index];
-                        let label = format!(
-                            "{}{}  ·  {}",
-                            if entry.pinned { "★ " } else { "" },
-                            kind(entry.clip.kind),
-                            Self::history_preview(entry)
-                        );
+                        let pin = if entry.pinned { "★ " } else { "" };
+                        let label = if entry.clip.kind == ClipKind::Image {
+                            format!("{pin}图片")
+                        } else {
+                            format!(
+                                "{pin}{}  ·  {}",
+                                kind(entry.clip.kind),
+                                Self::history_preview(entry)
+                            )
+                        };
+                        let button =
+                            match self
+                                .list_thumbnails
+                                .image(ui, &entry.clip, vec2(68.0, 32.0))
+                            {
+                                Some(image) => egui::Button::new((image, label)),
+                                None => egui::Button::new(label),
+                            };
                         if ui
                             .add_sized(
                                 [ui.available_width(), row_height],
-                                egui::Button::new(label)
-                                    .selected(row == self.quick.selected)
-                                    .truncate(),
+                                button.selected(row == self.quick.selected).truncate(),
                             )
                             .on_hover_ui(|ui| self.hover_preview.show(ui, &entry.clip))
                             .clicked()
@@ -2156,12 +2168,19 @@ impl App {
             let entry = &mut self.history.entries[index];
             let snippet = Self::history_preview(entry);
             ui.group(|ui| {
+                let title = RichText::new(snippet).strong();
+                let mut button = match self
+                    .list_thumbnails
+                    .image(ui, &entry.clip, vec2(88.0, 46.0))
+                {
+                    Some(image) => egui::Button::new((image, title)),
+                    None => egui::Button::new(title),
+                };
+                if entry.clip.kind == ClipKind::Image {
+                    button = button.min_size(vec2(0.0, 56.0));
+                }
                 let row_response = ui
-                    .add(
-                        egui::Button::new(RichText::new(&snippet).strong())
-                            .selected(row == self.selected)
-                            .wrap(),
-                    )
+                    .add(button.selected(row == self.selected).wrap())
                     .on_hover_ui(|ui| self.hover_preview.show(ui, &entry.clip));
                 if row_response.clicked() {
                     self.selected = row;
