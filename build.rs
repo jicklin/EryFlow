@@ -13,7 +13,14 @@ fn main() {
             build.flag("-fobjc-arc");
             println!("cargo:rustc-link-lib=framework=AppKit");
         }
-        build.file(source).compile("eryflow_locator");
+        let pet = if target == "macos" {
+            "native/pet_macos.m"
+        } else {
+            "native/pet_windows.c"
+        };
+        println!("cargo:rerun-if-changed={pet}");
+        println!("cargo:rerun-if-changed=native/pet_scene.h");
+        build.file(source).file(pet).compile("eryflow_locator");
     }
     println!("cargo:rerun-if-changed=assets/icons/EryFlow.ico");
     #[cfg(windows)]

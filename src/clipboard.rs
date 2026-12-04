@@ -310,9 +310,12 @@ impl Desktop {
             ClipKind::Text => self
                 .clipboard
                 .set_text(std::str::from_utf8(&clip.data)?.to_owned())?,
-            ClipKind::Html => self
-                .clipboard
-                .set_html(std::str::from_utf8(&clip.data)?.to_owned(), None)?,
+            ClipKind::Html => {
+                let html = std::str::from_utf8(&clip.data)?;
+                let plain = crate::html_text::extract(html);
+                self.clipboard
+                    .set_html(html, (!plain.is_empty()).then_some(plain.as_str()))?;
+            }
             ClipKind::Image => {
                 let image = decode(&clip.data, ImageFormat::Png, 8192)?;
                 if !active() {

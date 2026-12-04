@@ -55,13 +55,14 @@ pub fn run() -> Result<()> {
         return Err(error).context("无法锁定数据目录，EryFlow 可能已在运行");
     }
     let identity = Identity::load(&directory)?;
-    let (mut settings, settings_error) = match config::load(&directory.join("settings.json")) {
-        Ok(settings) => (settings, None),
-        Err(error) => (
-            Settings::default(),
-            Some(format!("读取设置失败，未覆盖原文件：{error:#}")),
-        ),
-    };
+    let (mut settings, settings_error) =
+        match config::load_settings(&directory.join("settings.json")) {
+            Ok(settings) => (settings, None),
+            Err(error) => (
+                Settings::default(),
+                Some(format!("读取设置失败，未覆盖原文件：{error:#}")),
+            ),
+        };
     let (mut history, history_error) =
         match config::load::<History>(&directory.join("clipboard.json")) {
             Ok(history) => (history, None),
@@ -137,6 +138,9 @@ struct Active {
 }
 
 struct App {
+    hover_preview: crate::clip_preview::HoverPreview,
+    #[cfg(any(windows, target_os = "macos"))]
+    pet: crate::pet::Pet,
     pair_inbox: VecDeque<crate::network::PairRequest>,
     pair_result: Option<(String, String, mpsc::Receiver<Result<()>>)>,
     audio_outputs: Vec<String>,
@@ -222,6 +226,13 @@ impl App {
         let loaded_records =
             config::load::<Vec<crate::transfer::Record>>(&directory.join("file-transfers.json"));
         let mut app = Self {
+            hover_preview: Default::default(),
+            #[cfg(any(windows, target_os = "macos"))]
+            pet: crate::pet::Pet::new(
+                settings.desktop_pet,
+                settings.pet_delivery,
+                settings.pet_dog,
+            ),
             pair_inbox: VecDeque::new(),
             pair_result: None,
             audio_outputs: Vec::new(),
@@ -365,6 +376,12 @@ impl App {
         self.configure_shortcut()?;
         config::save(&self.directory.join("settings.json"), &self.settings)?;
         self.configure_locator();
+        #[cfg(any(windows, target_os = "macos"))]
+        self.pet.configure(
+            self.settings.desktop_pet,
+            self.settings.pet_delivery,
+            self.settings.pet_dog,
+        );
         self.applied_history_limit = self.settings.history_limit;
         if self.history.trim(self.applied_history_limit) {
             self.flush_history();
@@ -462,6 +479,7 @@ impl App {
                 &self.identity,
             )?);
             active.settings.peers.clone_from(&self.settings.peers);
+            active.network.update_pet_layout(&self.settings);
         }
         Ok(())
     }
@@ -969,10 +987,26 @@ impl App {
                 }
             } else {
                 ui.label(format!(
-                    "已处理 {} / {}",
+                    "{} {} / {}",
+                    if view.received {
+                        "已写入"
+                    } else {
+                        "对方已确认"
+                    },
                     file_size(view.done),
                     file_size(view.size)
                 ));
+                if let Some(started) = view.started
+                    && view.done > 0
+                {
+                    let elapsed = started.elapsed().as_secs_f64();
+                    if elapsed >= 0.25 {
+                        ui.weak(format!(
+                            "平均速度：{:.1} MiB/s",
+                            view.done as f64 / 1_048_576.0 / elapsed
+                        ));
+                    }
+                }
                 ui.add(
                     egui::ProgressBar::new((view.done as f64 / view.size.max(1) as f64) as f32)
                         .show_percentage(),
@@ -1705,6 +1739,16 @@ impl App {
                 ui.strong("连接模式");
                 #[cfg(any(windows, target_os = "macos"))]
                 ui.checkbox(&mut self.settings.locate_pointer, "双击 Ctrl 找鼠标");
+                #[cfg(any(windows, target_os = "macos"))]
+                ui.horizontal(|ui| {
+                    ui.label("宠物外观");
+                    ui.selectable_value(&mut self.settings.pet_dog, false, "小猫");
+                    ui.selectable_value(&mut self.settings.pet_dog, true, "小狗");
+                });
+                #[cfg(any(windows, target_os = "macos"))]
+                ui.checkbox(&mut self.settings.desktop_pet, "日常散步");
+                #[cfg(any(windows, target_os = "macos"))]
+                ui.checkbox(&mut self.settings.pet_delivery, "文件传输送信动画");
                 ui.checkbox(
                     &mut self.settings.discovery,
                     "局域网自动发现（公布本机并查找附近设备）",
@@ -2063,6 +2107,7 @@ impl App {
                                     .selected(row == self.quick.selected)
                                     .truncate(),
                             )
+                            .on_hover_ui(|ui| self.hover_preview.show(ui, &entry.clip))
                             .clicked()
                         {
                             pick = Some(index);
@@ -2111,11 +2156,13 @@ impl App {
             let entry = &mut self.history.entries[index];
             let snippet = Self::history_preview(entry);
             ui.group(|ui| {
-                let row_response = ui.add(
-                    egui::Button::new(RichText::new(&snippet).strong())
-                        .selected(row == self.selected)
-                        .wrap(),
-                );
+                let row_response = ui
+                    .add(
+                        egui::Button::new(RichText::new(&snippet).strong())
+                            .selected(row == self.selected)
+                            .wrap(),
+                    )
+                    .on_hover_ui(|ui| self.hover_preview.show(ui, &entry.clip));
                 if row_response.clicked() {
                     self.selected = row;
                 }
@@ -2171,7 +2218,7 @@ impl App {
 impl App {
     fn history_preview(entry: &clipboard::Entry) -> String {
         match entry.clip.kind {
-            ClipKind::Image => "图像数据 (PNG)".into(),
+            ClipKind::Image => "图片 · 悬停预览".into(),
             ClipKind::Files => crate::file_clip::entries(&entry.clip.data)
                 .map(|files| {
                     let names = files
@@ -2220,6 +2267,13 @@ impl eframe::App for App {
             tray.handle_close(ctx);
         }
         self.tick(ctx);
+        #[cfg(any(windows, target_os = "macos"))]
+        if !self
+            .pet
+            .update(self.active.as_ref().map(|active| &active.network))
+        {
+            self.report("无法显示桌面宠物，可在设置中保存后重试。");
+        }
         self.pairing_dialog(ctx);
         let compact = ctx.screen_rect().width() < 940.0;
         let pending_file = self

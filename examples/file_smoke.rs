@@ -40,6 +40,7 @@ fn main() -> anyhow::Result<()> {
     let data_port = server.local_addr()?.port();
     drop(server);
     let mut host_settings = Settings {
+        desktop_pet: true,
         bind: "127.0.0.1".into(),
         name: "host".into(),
         data_port,
@@ -54,6 +55,7 @@ fn main() -> anyhow::Result<()> {
     let connect = |name: &str, id: &identity::Identity| {
         Network::start(
             Settings {
+                desktop_pet: name == "alpha",
                 role: Role::Client,
                 name: name.into(),
                 host: "127.0.0.1".into(),
@@ -102,6 +104,9 @@ fn main() -> anyhow::Result<()> {
     }
     let beta = connect("beta", &b)?;
     wait(|| alpha.file_targets().contains(&"beta".into()))?;
+    wait(|| matches!(alpha.pet_route(), Some((0, 2, _))))?;
+    assert!(matches!(hostnet.pet_route(), Some((1, 2, _))));
+    assert!(beta.pet_route().is_none());
     let src = root.join("movie.mp4");
     let dir = root.join("received");
     fs::create_dir(&dir)?;

@@ -13,6 +13,7 @@ eframe = { version = "0.32", default-features = false, features = ["default_font
 fs2 = "0.4"
 global-hotkey = "0.7"
 hex = "0.4"
+html5ever = "0.27"
 if-addrs = "0.15"
 mdns-sd = { version = "0.13", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

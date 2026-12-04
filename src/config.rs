@@ -75,6 +75,9 @@ pub struct Settings {
     pub history_limit: usize,
     pub clipboard_shortcut: String,
     pub locate_pointer: bool,
+    pub desktop_pet: bool,
+    pub pet_delivery: bool,
+    pub pet_dog: bool,
     pub receive_folder: String,
 }
 impl Default for Settings {
@@ -102,6 +105,9 @@ impl Default for Settings {
             history_limit: 150,
             clipboard_shortcut: "Ctrl+Shift+V".into(),
             locate_pointer: true,
+            desktop_pet: false,
+            pet_delivery: false,
+            pet_dog: false,
             receive_folder: String::new(),
         }
     }
@@ -251,6 +257,44 @@ pub fn data_dir() -> Result<PathBuf> {
         .context("无法获取应用数据目录")?
         .data_local_dir()
         .to_owned())
+}
+
+pub fn load_settings(path: &Path) -> Result<Settings> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Settings::default());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let legacy = value.get("pet_delivery").is_none();
+    let mut settings: Settings = serde_json::from_value(value)?;
+    if legacy {
+        settings.pet_delivery = settings.desktop_pet;
+    }
+    Ok(settings)
+}
+
+#[cfg(test)]
+#[test]
+fn independent_pet_settings() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("settings.json");
+    let fresh = load_settings(&path)?;
+    assert_eq!((fresh.desktop_pet, fresh.pet_delivery), (false, false));
+    for walk in [true, false] {
+        fs::write(&path, serde_json::json!({"desktop_pet": walk}).to_string())?;
+        let mut settings = load_settings(&path)?;
+        assert_eq!((settings.desktop_pet, settings.pet_delivery), (walk, walk));
+        for delivery in [true, false] {
+            settings.pet_delivery = delivery;
+            save(&path, &settings)?;
+            let loaded = load_settings(&path)?;
+            assert_eq!((loaded.desktop_pet, loaded.pet_delivery), (walk, delivery));
+        }
+    }
+    Ok(())
 }
 
 pub fn load<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {

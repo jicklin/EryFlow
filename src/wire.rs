@@ -68,6 +68,11 @@ pub enum Packet {
         id: u64,
         msg: FileMsg,
     },
+    PetRoute {
+        slot: u8,
+        count: u8,
+        elapsed_ms: u64,
+    },
 }
 
 pub const CHUNK: usize = 256 * 1024;

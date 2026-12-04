@@ -21,6 +21,7 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const VERSION: u16 = 3;
+const PET_ALPN: &[u8] = b"eryflow-pet/1";
 const DEADLINE: Duration = Duration::from_secs(10);
 
 fn trusted_names(settings: &Settings) -> HashMap<String, String> {
@@ -106,6 +107,7 @@ pub struct Media {
 
 #[derive(Clone)]
 struct Link {
+    pet: bool,
     id: u64,
     out: queue::Sender<Packet>,
     media: queue::Sender<Packet>,
@@ -116,6 +118,9 @@ struct Link {
 type Links = Arc<Mutex<HashMap<String, Link>>>;
 
 struct Session {
+    pet_epoch: std::time::Instant,
+    pet_layout: Mutex<Vec<crate::config::Peer>>,
+    pet_clock: Mutex<Option<(u8, u8, u64, std::time::Instant)>>,
     trusted: Mutex<Option<(TlsAcceptor, HashMap<String, String>)>>,
     settings: Settings,
     links: Links,
@@ -137,7 +142,7 @@ pub struct Network {
 }
 impl Network {
     pub fn start(settings: Settings, identity: &Identity, media: Arc<Media>) -> Result<Self> {
-        let server = (settings.role == Role::Server)
+        let mut server = (settings.role == Role::Server)
             .then(|| {
                 identity.server(
                     settings
@@ -148,12 +153,20 @@ impl Network {
                 )
             })
             .transpose()?;
-        let client = (settings.role == Role::Client)
+        if let Some(tls) = &mut server {
+            tls.alpn_protocols = vec![PET_ALPN.to_vec()];
+        }
+        let mut client = (settings.role == Role::Client)
             .then(|| {
                 identity
                     .client(normalize_pin(&settings.server_fingerprint).context("缺少主机指纹")?)
             })
             .transpose()?;
+        if settings.desktop_pet
+            && let Some(tls) = &mut client
+        {
+            tls.alpn_protocols = vec![PET_ALPN.to_vec()];
+        }
         let address = format!("{}:{}", settings.bind, settings.data_port);
         let listener = if server.is_some() {
             let listener = std::net::TcpListener::bind(&address)
@@ -174,6 +187,9 @@ impl Network {
             )
         });
         let session = Arc::new(Session {
+            pet_epoch: std::time::Instant::now(),
+            pet_layout: Mutex::new(settings.peers.clone()),
+            pet_clock: Mutex::new(None),
             trusted: Mutex::new(trusted),
             devices: watch::channel(Vec::new()).0,
             file_in: file_in.clone(),
@@ -232,9 +248,42 @@ impl Network {
 
     pub fn update_trusted(&self, settings: &Settings, identity: &Identity) -> Result<()> {
         let names = trusted_names(settings);
-        let tls = identity.server(names.keys().cloned().collect())?;
+        let mut tls = identity.server(names.keys().cloned().collect())?;
+        tls.alpn_protocols = vec![PET_ALPN.to_vec()];
+        self.update_pet_layout(settings);
         *self.session.trusted.lock().unwrap() = Some((TlsAcceptor::from(Arc::new(tls)), names));
         Ok(())
+    }
+
+    pub fn update_pet_layout(&self, settings: &Settings) {
+        self.session
+            .pet_layout
+            .lock()
+            .unwrap()
+            .clone_from(&settings.peers);
+    }
+
+    pub fn pet_route(&self) -> Option<(u8, u8, u64)> {
+        if !self.session.settings.desktop_pet {
+            return None;
+        }
+        if self.session.settings.role == Role::Server {
+            self.session.pet_route(&self.session.settings.name)
+        } else {
+            self.session
+                .pet_clock
+                .lock()
+                .unwrap()
+                .and_then(|(slot, count, time, stamp)| {
+                    (stamp.elapsed() < DEADLINE).then(|| {
+                        (
+                            slot,
+                            count,
+                            time.saturating_add(stamp.elapsed().as_millis() as u64),
+                        )
+                    })
+                })
+        }
     }
 
     pub fn file_targets(&self) -> Vec<String> {
@@ -321,6 +370,30 @@ impl Session {
             .map_err(|_| anyhow::anyhow!("目标电脑正忙或已断开"))
     }
 
+    fn pet_route(&self, target: &str) -> Option<(u8, u8, u64)> {
+        let layout = self.pet_layout.lock().unwrap();
+        let links = self.links.lock().unwrap();
+        let mut route: Vec<_> = layout
+            .iter()
+            .filter(|peer| links.get(&peer.name).is_some_and(|link| link.pet))
+            .map(|peer| (peer.y, peer.x, peer.name.as_str()))
+            .collect();
+        if self.settings.desktop_pet {
+            route.push((0, 0, &self.settings.name));
+        }
+        route.sort_unstable();
+        route
+            .iter()
+            .position(|(_, _, name)| *name == target)
+            .map(|slot| {
+                (
+                    slot as u8,
+                    route.len() as u8,
+                    self.pet_epoch.elapsed().as_millis() as u64,
+                )
+            })
+    }
+
     fn update_devices(&self, links: &HashMap<String, Link>) {
         if self.settings.role == Role::Server {
             let mut names: Vec<_> = links
@@ -358,7 +431,8 @@ impl Session {
                             let expected = names.get(&pin).context("设备未配对")?;
                             let name = session.hello(&mut tls).await?;
                             ensure!(&name == expected, "证书对应的设备名应为 {expected}，而不是 {name}");
-                            session.link(tls, name).await
+                            let pet = tls.get_ref().1.alpn_protocol() == Some(PET_ALPN);
+                            session.link(tls, name, pet).await
                         }.await;
                         if let Err(error) = result { session.emit(Event::Status(format!("客户端连接结束：{error:#}"))); }
                     });
@@ -428,7 +502,8 @@ impl Session {
                 )
                 .await??;
                 let name = self.hello(&mut tls).await?;
-                self.link(tls, name).await
+                let pet = tls.get_ref().1.alpn_protocol() == Some(PET_ALPN);
+                self.link(tls, name, pet).await
             }
             .await;
             if let Err(error) = result {
@@ -459,7 +534,12 @@ impl Session {
         .await?
     }
 
-    async fn link(&self, stream: impl AsyncRead + AsyncWrite + Unpin, name: String) -> Result<()> {
+    async fn link(
+        &self,
+        stream: impl AsyncRead + AsyncWrite + Unpin,
+        name: String,
+        pet: bool,
+    ) -> Result<()> {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (out, mut outgoing) = queue::channel(8);
@@ -478,6 +558,7 @@ impl Session {
             links.insert(
                 name.clone(),
                 Link {
+                    pet,
                     id,
                     out: out.clone(),
                     media,
@@ -502,7 +583,9 @@ impl Session {
                 let packet = tokio::select! {
                     biased;
                     Ok(()) = screen_requests.changed() => Packet::ScreenRequest(*screen_requests.borrow_and_update()),
-                    _ = keepalive.tick() => Packet::Ping,
+                    _ = keepalive.tick() => if pet && self.settings.role == Role::Server && let Some((slot,count,elapsed_ms)) = self.pet_route(&name) {
+                        Packet::PetRoute { slot, count, elapsed_ms }
+                    } else { Packet::Ping },
                     Ok(()) = devices.changed(), if self.settings.role == Role::Server => Packet::Devices(devices.borrow_and_update().clone()),
                     Some(packet) = outgoing.recv() => packet,
                     Some(packet) = media_out.recv() => packet,
@@ -523,6 +606,7 @@ impl Session {
         }
         drop(links);
         if self.settings.role == Role::Client {
+            *self.pet_clock.lock().unwrap() = None;
             self.devices.send_replace(Vec::new());
             self.capture.send_replace(false);
         }
@@ -534,6 +618,14 @@ impl Session {
     fn receive(&self, name: &str, packet: Packet) -> Result<()> {
         let server = self.settings.role == Role::Server;
         match packet {
+            Packet::PetRoute {
+                slot,
+                count,
+                elapsed_ms,
+            } if !server && self.settings.desktop_pet && count <= 13 && slot < count => {
+                *self.pet_clock.lock().unwrap() =
+                    Some((slot, count, elapsed_ms, std::time::Instant::now()));
+            }
             Packet::Devices(names) if !server => {
                 ensure!(
                     names.len() <= 13 && names.iter().all(|name| crate::config::valid_name(name)),

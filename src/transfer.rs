@@ -17,6 +17,8 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+const SEND_WINDOW: u64 = 4 * CHUNK as u64;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outcome {
     Saved,
@@ -65,6 +67,7 @@ pub struct View {
     pub name: String,
     pub size: u64,
     pub done: u64,
+    pub started: Option<Instant>,
     pub pending: bool,
     pub active: bool,
     pub status: String,
@@ -72,7 +75,7 @@ pub struct View {
 
 enum Phase {
     Offered(File),
-    Sending(File),
+    Sending { file: File, sent: u64 },
     Confirm,
     Receiving(NamedTempFile, PathBuf),
     AwaitSaved,
@@ -266,6 +269,7 @@ fn handle(
             ensure!(!dest.try_exists()?, "同名文件已存在，请换一个保存目录");
             job.phase = Phase::Receiving(NamedTempFile::new_in(dir)?, dest);
             job.view.pending = false;
+            job.view.started = Some(Instant::now());
             job.view.status = "正在接收".into();
             job.touched = Instant::now();
             send(&peer, id, FileMsg::Ready)?;
@@ -298,10 +302,24 @@ fn handle(
             let Phase::Offered(file) = std::mem::replace(&mut job.phase, Phase::AwaitSaved) else {
                 unreachable!()
             };
-            job.phase = Phase::Sending(file);
+            job.phase = Phase::Sending { file, sent: 0 };
+            job.view.started = Some(Instant::now());
             job.view.status = "正在发送".into();
         }
-        (Phase::Sending(_), FileMsg::Ack(offset)) if offset == job.view.done => {}
+        (Phase::Sending { sent, .. }, FileMsg::Ack(offset)) => {
+            ensure!(
+                offset
+                    == job
+                        .view
+                        .done
+                        .saturating_add(CHUNK as u64)
+                        .min(job.view.size)
+                    && offset > job.view.done
+                    && offset <= *sent,
+                "接收端确认位置无效"
+            );
+            job.view.done = offset;
+        }
         (Phase::Receiving(file, _), FileMsg::Chunk { offset, data }) => {
             ensure!(
                 offset == job.view.done
@@ -342,20 +360,84 @@ fn handle(
         }
         _ => bail!("文件传输状态不匹配"),
     }
-    if let Phase::Sending(file) = &mut job.phase {
+    if let Phase::Sending { file, sent } = &mut job.phase {
         if job.view.done == job.view.size {
             ensure!(file.read(&mut [0])? == 0, "发送期间文件大小发生变化");
             job.phase = Phase::AwaitSaved;
             job.view.status = "等待对方校验并保存".into();
             send(&peer, id, FileMsg::End(job.hash.clone().finalize().into()))?;
         } else {
-            let mut data = vec![0; (job.view.size - job.view.done).min(CHUNK as u64) as usize];
-            file.read_exact(&mut data)?;
-            job.hash.update(&data);
-            let offset = job.view.done;
-            job.view.done += data.len() as u64;
-            send(&peer, id, FileMsg::Chunk { offset, data })?;
+            let limit = job.view.done.saturating_add(SEND_WINDOW).min(job.view.size);
+            while *sent < limit {
+                let mut data = vec![0; (limit - *sent).min(CHUNK as u64) as usize];
+                file.read_exact(&mut data)?;
+                job.hash.update(&data);
+                let offset = *sent;
+                *sent += data.len() as u64;
+                send(&peer, id, FileMsg::Chunk { offset, data })?;
+            }
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn bounded_window_with_legacy_chunk_acks() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        for size in [0, CHUNK, SEND_WINDOW as usize + CHUNK + 17] {
+            let path = directory.path().join("sample.bin");
+            let bytes: Vec<_> = (0..size).map(|index| (index % 251) as u8).collect();
+            fs::write(&path, &bytes)?;
+            let mut task = None;
+            let messages = RefCell::new(Vec::new());
+            let send = |_: &str, _: u64, message: FileMsg| {
+                messages.borrow_mut().push(message);
+                Ok(())
+            };
+            handle(&mut task, Command::Send("remote".into(), path), &send)?;
+            assert!(matches!(
+                messages.take().as_slice(),
+                [FileMsg::Offer { .. }]
+            ));
+            let id = task.as_ref().unwrap().view.id;
+            let packet = |msg| Command::Packet("remote".into(), id, msg);
+            handle(&mut task, packet(FileMsg::Ready), &send)?;
+            let mut sent = 0;
+            let mut confirmed = 0;
+            loop {
+                let batch = messages.take();
+                if sent == 0 && size > 0 {
+                    assert_eq!(batch.len(), size.div_ceil(CHUNK).min(4));
+                }
+                if confirmed == size {
+                    assert!(
+                        matches!(batch.as_slice(), [FileMsg::End(hash)] if *hash == <[u8; 32]>::from(Sha256::digest(&bytes)))
+                    );
+                    assert!(matches!(
+                        handle(&mut task, packet(FileMsg::Saved), &send)?,
+                        Some((Outcome::Saved, _))
+                    ));
+                    break;
+                }
+                for message in batch {
+                    let FileMsg::Chunk { offset, data } = message else {
+                        panic!("expected chunk")
+                    };
+                    assert_eq!(offset as usize, sent);
+                    assert_eq!(data, bytes[sent..sent + data.len()]);
+                    sent += data.len();
+                }
+                assert!(sent > confirmed && sent - confirmed <= SEND_WINDOW as usize);
+                confirmed = (confirmed + CHUNK).min(sent);
+                handle(&mut task, packet(FileMsg::Ack(confirmed as u64)), &send)?;
+                assert_eq!(task.as_ref().unwrap().view.done, confirmed as u64);
+            }
+        }
+        Ok(())
+    }
 }
