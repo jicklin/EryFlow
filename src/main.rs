@@ -15,6 +15,7 @@ mod network;
 #[cfg(any(windows, target_os = "macos"))]
 mod pet;
 mod screen;
+mod shortcut;
 mod transfer;
 #[cfg(any(windows, target_os = "macos"))]
 mod tray;

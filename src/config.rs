@@ -51,6 +51,45 @@ impl Default for ClipPolicy {
 pub const HISTORY_LIMIT_MAX: usize = 1000;
 pub const HISTORY_CAPACITY_MIB_MAX: usize = 128;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(i32)]
+pub enum PetHome {
+    #[default]
+    None = 0,
+    Box = 1,
+    Kennel = 2,
+}
+
+pub const PET_REMINDER_MINUTES_MAX: u16 = 720;
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PetReminders {
+    pub rest: bool,
+    pub rest_minutes: u16,
+    pub water: bool,
+    pub water_minutes: u16,
+}
+
+impl Default for PetReminders {
+    fn default() -> Self {
+        Self {
+            rest: false,
+            rest_minutes: 50,
+            water: false,
+            water_minutes: 60,
+        }
+    }
+}
+
+impl PetReminders {
+    pub fn clamp_minutes(&mut self) {
+        self.rest_minutes = self.rest_minutes.clamp(1, PET_REMINDER_MINUTES_MAX);
+        self.water_minutes = self.water_minutes.clamp(1, PET_REMINDER_MINUTES_MAX);
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -81,6 +120,8 @@ pub struct Settings {
     pub desktop_pet: bool,
     pub pet_delivery: bool,
     pub pet_dog: bool,
+    pub pet_home: PetHome,
+    pub pet_reminders: PetReminders,
     pub receive_folder: String,
 }
 impl Default for Settings {
@@ -113,6 +154,8 @@ impl Default for Settings {
             desktop_pet: false,
             pet_delivery: false,
             pet_dog: false,
+            pet_home: PetHome::None,
+            pet_reminders: PetReminders::default(),
             receive_folder: String::new(),
         }
     }
@@ -283,6 +326,7 @@ pub fn load_settings(path: &Path) -> Result<Settings> {
     if legacy {
         settings.pet_delivery = settings.desktop_pet;
     }
+    settings.pet_reminders.clamp_minutes();
     Ok(settings)
 }
 
@@ -304,6 +348,36 @@ fn independent_pet_settings() -> Result<()> {
             assert_eq!((loaded.desktop_pet, loaded.pet_delivery), (walk, delivery));
         }
     }
+    Ok(())
+}
+
+#[test]
+fn pet_reminders_use_independent_defaults_and_intervals() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("settings.json");
+    for legacy in ["{}", r#"{"desktop_pet":true}"#] {
+        fs::write(&path, legacy)?;
+        let reminders = load_settings(&path)?.pet_reminders;
+        assert!(!reminders.rest && !reminders.water);
+        assert_eq!((reminders.rest_minutes, reminders.water_minutes), (50, 60));
+    }
+    fs::write(
+        &path,
+        r#"{"pet_reminders":{"water":true,"water_minutes":900}}"#,
+    )?;
+    let mut settings = load_settings(&path)?;
+    assert!(!settings.pet_reminders.rest && settings.pet_reminders.water);
+    assert_eq!(
+        settings.pet_reminders.water_minutes,
+        PET_REMINDER_MINUTES_MAX
+    );
+    settings.pet_reminders.rest = true;
+    settings.pet_reminders.rest_minutes = 25;
+    settings.pet_reminders.water_minutes = 40;
+    save(&path, &settings)?;
+    let reminders = load_settings(&path)?.pet_reminders;
+    assert!(reminders.rest && reminders.water);
+    assert_eq!((reminders.rest_minutes, reminders.water_minutes), (25, 40));
     Ok(())
 }
 

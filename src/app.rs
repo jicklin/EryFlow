@@ -186,6 +186,7 @@ struct App {
     status_rx: mpsc::Receiver<String>,
     _hotkeys: Option<GlobalHotKeyManager>,
     clipboard_hotkey: Option<HotKey>,
+    shortcut_recording: Option<ShortcutRecording>,
     hotkey_events: mpsc::Receiver<GlobalHotKeyEvent>,
     quick: QuickPanel,
     history_dirty: Option<Instant>,
@@ -212,6 +213,12 @@ struct QuickPanel {
     error: String,
 }
 
+#[derive(Default)]
+struct ShortcutRecording {
+    candidate: Option<String>,
+    error: String,
+}
+
 impl App {
     fn new(
         directory: PathBuf,
@@ -234,11 +241,7 @@ impl App {
             hover_preview: Default::default(),
             list_thumbnails: Default::default(),
             #[cfg(any(windows, target_os = "macos"))]
-            pet: crate::pet::Pet::new(
-                settings.desktop_pet,
-                settings.pet_delivery,
-                settings.pet_dog,
-            ),
+            pet: crate::pet::Pet::new(&settings),
             pair_inbox: VecDeque::new(),
             pair_result: None,
             audio_outputs: Vec::new(),
@@ -280,6 +283,7 @@ impl App {
             status_rx,
             _hotkeys: None,
             clipboard_hotkey: None,
+            shortcut_recording: None,
             hotkey_events,
             quick: QuickPanel::default(),
             history_dirty: None,
@@ -297,6 +301,10 @@ impl App {
         }
         app.configure_discovery();
         app.configure_locator();
+        #[cfg(any(windows, target_os = "macos"))]
+        if !crate::pet::configure_reminders(app.settings.pet_reminders, app.settings.pet_dog) {
+            app.report("无法启动宠物提醒，可在设置中重新保存后重试。");
+        }
         match Worker::start() {
             Ok(desktop) => app.desktop = Some(desktop),
             Err(error) => app.report(format!("无法打开系统剪贴板：{error:#}")),
@@ -304,7 +312,9 @@ impl App {
         match GlobalHotKeyManager::new() {
             Ok(manager) => {
                 app._hotkeys = Some(manager);
-                if let Err(error) = app.configure_shortcut() {
+                if let Err(error) = crate::shortcut::parse(&app.settings.clipboard_shortcut)
+                    .and_then(|key| app.register_shortcut(key))
+                {
                     app.report(format!("无法注册剪贴板快捷键：{error:#}"));
                 }
             }
@@ -380,15 +390,16 @@ impl App {
     }
 
     fn save(&mut self) -> Result<()> {
-        self.configure_shortcut()?;
         config::save(&self.directory.join("settings.json"), &self.settings)?;
         self.configure_locator();
         #[cfg(any(windows, target_os = "macos"))]
-        self.pet.configure(
-            self.settings.desktop_pet,
-            self.settings.pet_delivery,
-            self.settings.pet_dog,
-        );
+        {
+            self.pet.configure(&self.settings);
+            if !crate::pet::configure_reminders(self.settings.pet_reminders, self.settings.pet_dog)
+            {
+                self.log("无法启动宠物提醒，可在设置中重新保存后重试。".into());
+            }
+        }
         self.applied_history_limit = self.settings.history_limit;
         self.applied_history_capacity = self.settings.history_capacity_bytes();
         if self
@@ -412,18 +423,7 @@ impl App {
         }
     }
 
-    fn configure_shortcut(&mut self) -> Result<()> {
-        let text = self.settings.clipboard_shortcut.trim();
-        let next = if text.is_empty() {
-            None
-        } else {
-            let key: HotKey = text.parse().context("快捷键格式无效，例如 Ctrl+Shift+V")?;
-            anyhow::ensure!(
-                !key.mods.is_empty(),
-                "请至少使用一个修饰键，如 Ctrl、Alt 或 Cmd"
-            );
-            Some(key)
-        };
+    fn register_shortcut(&mut self, next: Option<HotKey>) -> Result<()> {
         if next == self.clipboard_hotkey {
             return Ok(());
         }
@@ -442,6 +442,22 @@ impl App {
             return Err(error.into());
         }
         self.clipboard_hotkey = next;
+        Ok(())
+    }
+
+    fn save_shortcut(&mut self, text: &str) -> Result<()> {
+        let path = self.directory.join("settings.json");
+        let mut saved = config::load_settings(&path)?;
+        let next = crate::shortcut::parse(text)?;
+        let previous = self.clipboard_hotkey;
+        self.register_shortcut(next)?;
+        saved.clipboard_shortcut = text.into();
+        if let Err(error) = config::save(&path, &saved) {
+            self.register_shortcut(previous)
+                .context(format!("写入快捷键失败（{error:#}），且无法恢复原热键"))?;
+            return Err(error.context("无法写入快捷键设置"));
+        }
+        self.settings.clipboard_shortcut = saved.clipboard_shortcut;
         Ok(())
     }
 
@@ -758,6 +774,11 @@ impl App {
                 .is_some_and(|key| key.id() == event.id)
                 && event.state == HotKeyState::Pressed
             {
+                if let Some(recording) = &mut self.shortcut_recording {
+                    recording.candidate = Some(self.settings.clipboard_shortcut.clone());
+                    recording.error.clear();
+                    continue;
+                }
                 self.quick = QuickPanel {
                     open: !self.quick.open,
                     focus: true,
@@ -1750,8 +1771,11 @@ impl App {
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         heading(ui, "设置", "屏幕、音频和剪贴板权限按本机分别设置。");
+        ui.group(|ui| self.shortcut_settings(ui));
+        #[cfg(any(windows, target_os = "macos"))]
+        ui.group(|ui| self.pet_reminder_settings(ui));
         if self.active.is_some() {
-            ui.label("运行中。停止连接后可修改设置。");
+            ui.label("运行中。停止连接后可修改下方设置。");
         }
         ui.add_enabled_ui(self.active.is_none(), |ui| {
             ui.group(|ui| {
@@ -1766,6 +1790,16 @@ impl App {
                 });
                 #[cfg(any(windows, target_os = "macos"))]
                 ui.checkbox(&mut self.settings.desktop_pet, "日常散步");
+                #[cfg(any(windows, target_os = "macos"))]
+                ui.add_enabled_ui(self.settings.desktop_pet, |ui| {
+                    use config::PetHome;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("宠物小窝");
+                        for (label, home) in [("不放", PetHome::None), ("纸箱", PetHome::Box), ("木屋", PetHome::Kennel)] {
+                            ui.selectable_value(&mut self.settings.pet_home, home, label);
+                        }
+                    });
+                });
                 #[cfg(any(windows, target_os = "macos"))]
                 ui.checkbox(&mut self.settings.pet_delivery, "文件传输送信动画");
                 ui.checkbox(
@@ -1881,18 +1915,6 @@ impl App {
             ui.group(|ui| {
                 ui.strong("剪贴板");
                 ui.checkbox(&mut self.settings.history, "记录本地与收到的剪贴板历史");
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("快捷面板热键");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.settings.clipboard_shortcut)
-                            .desired_width(155.0)
-                            .hint_text("例：Ctrl+Alt+V"),
-                    );
-                    if ui.small_button("恢复默认").clicked() {
-                        self.settings.clipboard_shortcut = "Ctrl+Shift+V".into();
-                    }
-                });
-                ui.weak("留空可禁用。保存后生效；macOS 也可使用 Cmd。");
                 ui.horizontal(|ui| {
                     ui.label("历史最多保留");
                     ui.add(
@@ -1963,6 +1985,131 @@ impl App {
                 }
             }
         });
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn pet_reminder_settings(&mut self, ui: &mut egui::Ui) {
+        ui.strong("宠物提醒");
+        ui.weak("仅在本机提醒。无需开启散步，主窗口收起后也会继续计时。");
+        let reminders = &mut self.settings.pet_reminders;
+        for (label, enabled, minutes) in [
+            ("休息提醒", &mut reminders.rest, &mut reminders.rest_minutes),
+            (
+                "喝水提醒",
+                &mut reminders.water,
+                &mut reminders.water_minutes,
+            ),
+        ] {
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(enabled, label);
+                ui.add_enabled(
+                    *enabled,
+                    egui::DragValue::new(minutes)
+                        .range(1..=config::PET_REMINDER_MINUTES_MAX)
+                        .prefix("每隔 ")
+                        .suffix(" 分钟"),
+                );
+            });
+        }
+        if ui.button("保存提醒设置").clicked() {
+            let mut reminders = *reminders;
+            reminders.clamp_minutes();
+            let path = self.directory.join("settings.json");
+            let result = config::load_settings(&path).and_then(|mut saved| {
+                saved.pet_reminders = reminders;
+                config::save(&path, &saved)?;
+                Ok(crate::pet::configure_reminders(reminders, saved.pet_dog))
+            });
+            match result {
+                Ok(true) => self.report("宠物提醒设置已保存"),
+                Ok(false) => self.report("提醒设置已保存，但无法启动桌面提醒。"),
+                Err(error) => self.report(format!("无法保存宠物提醒：{error:#}")),
+            }
+        }
+    }
+
+    fn shortcut_settings(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("快捷面板热键");
+            let configured = &self.settings.clipboard_shortcut;
+            if configured.trim().is_empty() {
+                ui.weak("已禁用");
+            } else {
+                ui.monospace(configured);
+                if self.clipboard_hotkey.is_none() {
+                    ui.weak("未注册成功");
+                }
+            }
+            if ui.button("录入热键…").clicked() {
+                self.shortcut_recording = Some(ShortcutRecording::default());
+            }
+            for (label, value) in [("恢复默认", crate::shortcut::DEFAULT), ("禁用", "")] {
+                if ui.small_button(label).clicked() {
+                    match self.save_shortcut(value) {
+                        Ok(()) => self.report(if value.is_empty() {
+                            "已禁用快捷面板热键"
+                        } else {
+                            "已恢复默认热键"
+                        }),
+                        Err(error) => self.report(format!("无法更改快捷面板热键：{error:#}")),
+                    }
+                }
+            }
+        });
+    }
+
+    fn shortcut_dialog(&mut self, ctx: &Gui) {
+        let Some(recording) = &mut self.shortcut_recording else {
+            return;
+        };
+        match ctx.input(|input| crate::shortcut::capture(&input.events)) {
+            Some(crate::shortcut::Input::Cancel) => {
+                self.shortcut_recording = None;
+                return;
+            }
+            Some(crate::shortcut::Input::Chord(Ok(candidate))) => {
+                recording.candidate = Some(candidate);
+                recording.error.clear();
+            }
+            Some(crate::shortcut::Input::Chord(Err(error))) => {
+                recording.candidate = None;
+                recording.error = error.to_string();
+            }
+            None => {}
+        }
+        let modal =
+            egui::Modal::new(egui::Id::new("clipboard-shortcut-recording")).show(ctx, |ui| {
+                ui.heading("录入快捷面板热键");
+                ui.label("按下组合键，例如 Ctrl+Alt+V；先松开普通键，再松开修饰键。Esc 取消。");
+                ui.monospace(recording.candidate.as_deref().unwrap_or("等待按键…"));
+                if !recording.error.is_empty() {
+                    ui.colored_label(Color32::LIGHT_RED, &recording.error);
+                }
+                ui.horizontal(|ui| {
+                    let save = ui
+                        .add_enabled(recording.candidate.is_some(), egui::Button::new("保存热键"))
+                        .clicked();
+                    (save, ui.button("取消").clicked())
+                })
+                .inner
+            });
+        if modal.inner.1 || modal.backdrop_response.clicked() {
+            self.shortcut_recording = None;
+        } else if modal.inner.0
+            && let Some(candidate) = recording.candidate.clone()
+        {
+            match self.save_shortcut(&candidate) {
+                Ok(()) => {
+                    self.shortcut_recording = None;
+                    self.report(format!("快捷面板热键已设为 {candidate}"));
+                }
+                Err(error) => {
+                    if let Some(recording) = &mut self.shortcut_recording {
+                        recording.error = format!("{error:#}");
+                    }
+                }
+            }
+        }
     }
 
     fn clipboard_page(&mut self, ui: &mut egui::Ui) {
@@ -2463,6 +2610,7 @@ impl eframe::App for App {
             });
         self.fullscreen(ctx);
         self.quick_panel(ctx);
+        self.shortcut_dialog(ctx);
         ctx.request_repaint_after(if self.mirror_target.is_some() {
             Duration::from_millis(30)
         } else if self.active.is_some() {
