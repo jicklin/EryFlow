@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs,
-    io::Write,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
 };
 
@@ -467,14 +467,65 @@ pub fn load<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> 
 }
 
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    atomic_write_with(path, |file| file.write_all(data).map_err(Into::into))
+}
+
+fn atomic_write_with(path: &Path, write: impl FnOnce(&mut fs::File) -> Result<()>) -> Result<()> {
     let directory = path.parent().context("文件没有父目录")?;
     fs::create_dir_all(directory)?;
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    file.write_all(data)?;
+    write(file.as_file_mut())?;
     file.persist(path)?;
     Ok(())
 }
 
 pub fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    atomic_write(path, &serde_json::to_vec(value)?)
+    atomic_write_with(path, |file| {
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer(&mut writer, value)?;
+        writer.flush()?;
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::*;
+    use serde::ser::SerializeSeq;
+
+    #[test]
+    fn streaming_save_matches_previous_json_format() -> Result<()> {
+        use crate::wire::{Clip, ClipKind};
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("clipboard.json");
+        let clip = Clip {
+            kind: ClipKind::Image,
+            data: (0..=255).cycle().take(32 * 1024).collect(),
+        };
+        save(&path, &clip)?;
+        assert_eq!(fs::read(&path)?, serde_json::to_vec(&clip)?);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_streaming_save_preserves_existing_file() -> Result<()> {
+        struct Interrupted;
+
+        impl Serialize for Interrupted {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut sequence = serializer.serialize_seq(None)?;
+                sequence.serialize_element(&"x".repeat(32 * 1024))?;
+                Err(serde::ser::Error::custom("interrupted serialization"))
+            }
+        }
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("clipboard.json");
+        save(&path, &"old")?;
+        assert!(save(&path, &Interrupted).is_err());
+        assert_eq!(fs::read(&path)?, br#""old""#);
+        assert_eq!(fs::read_dir(directory.path())?.count(), 1);
+        Ok(())
+    }
 }

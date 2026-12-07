@@ -3564,22 +3564,8 @@ fn configure_ui(ctx: &Gui) {
         style.spacing.button_padding = vec2(10.0, 5.0);
     });
     let mut fonts = egui::FontDefinitions::default();
-    #[cfg(windows)]
-    let paths = [
-        PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:/Windows".into()))
-            .join("Fonts/msyh.ttc"),
-        PathBuf::from("C:/Windows/Fonts/simhei.ttf"),
-    ];
-    #[cfg(not(windows))]
-    let paths = [
-        PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
-        PathBuf::from("/System/Library/Fonts/Supplemental/Songti.ttc"),
-    ];
-    if let Some(font) = paths.iter().find_map(|path| fs::read(path).ok()) {
-        fonts.font_data.insert(
-            "system-cjk".into(),
-            Arc::new(egui::FontData::from_owned(font)),
-        );
+    if let Some(font) = crate::system_font::cjk() {
+        fonts.font_data.insert("system-cjk".into(), Arc::new(font));
         for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
             fonts
                 .families
