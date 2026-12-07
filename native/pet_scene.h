@@ -401,9 +401,11 @@ static void paint_pet(void *canvas, PetRect rect, PetPose pose, int skin) {
 
 static void (*pet_todo_handler)(void);
 
+#ifndef _WIN32
 void ery_pet_set_todo_handler(void (*handler)(void)) {
     pet_todo_handler = handler;
 }
+#endif
 
 static void paint_sprite_pixel(void *canvas, int col, int row, int width, int height, unsigned color) {
     uint32_t *pixels = canvas;

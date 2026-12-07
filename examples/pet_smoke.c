@@ -3,13 +3,10 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
-static int overlay_failures;
+static LONG overlay_failures;
 
 static BOOL WINAPI test_layered_attributes(HWND window, COLORREF key, BYTE alpha, DWORD flags) {
-    if (overlay_failures > 0) {
-        --overlay_failures;
-        return FALSE;
-    }
+    if (InterlockedExchange(&overlay_failures, 0)) return FALSE;
     return SetLayeredWindowAttributes(window, key, alpha, flags);
 }
 
@@ -17,42 +14,64 @@ static BOOL WINAPI test_layered_attributes(HWND window, COLORREF key, BYTE alpha
 #include "../native/pet_windows.c"
 #undef SetLayeredWindowAttributes
 
-static void pump_messages(void) {
-    MSG message;
-    while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) {
-        TranslateMessage(&message);
-        DispatchMessageW(&message);
+typedef struct { HWND except, found; } OverlaySearch;
+
+static BOOL CALLBACK find_overlay(HWND window, LPARAM data) {
+    OverlaySearch *search = (OverlaySearch *)data;
+    wchar_t name[32];
+    if (window != search->except && GetClassNameW(window, name, 32) && !lstrcmpW(name, cat_class)
+        && IsWindowVisible(window)) {
+        search->found = window;
+        return FALSE;
     }
+    return TRUE;
 }
 
-static void check_minimized_startup(void) {
+static HWND wait_for_overlay(HWND except, DWORD timeout_ms) {
+    uint64_t deadline = GetTickCount64() + timeout_ms;
+    do {
+        OverlaySearch search = {except, NULL};
+        EnumThreadWindows(GetThreadId(pet_thread), find_overlay, (LPARAM)&search);
+        if (search.found) return search.found;
+        Sleep(10);
+    } while (GetTickCount64() < deadline);
+    return NULL;
+}
+
+static void wait_for_visibility(HWND window, int visible, DWORD timeout_ms) {
+    uint64_t deadline = GetTickCount64() + timeout_ms;
+    while (!!IsWindowVisible(window) != visible && GetTickCount64() < deadline) Sleep(10);
+    assert(IsWindow(window) && !!IsWindowVisible(window) == visible);
+}
+
+static void check_minimized_cross_screen(void) {
     HWND root = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"EryFlow Pet Test",
         WS_OVERLAPPEDWINDOW | WS_MINIMIZE, 0, 0, 200, 100, NULL, NULL, GetModuleHandleW(NULL), NULL);
     assert(root && IsIconic(root));
 
-    overlay_failures = 1;
-    assert(!ery_pet_update(0, 1, 500, roaming, pet_skin_dog, pet_home_none, 78, 0));
-    assert(!cat && overlay_retry_timer);
-    uint64_t deadline = GetTickCount64() + 3000;
-    while (!cat && GetTickCount64() < deadline) {
-        pump_messages();
-        Sleep(10);
-    }
-    assert(cat && IsWindowVisible(cat) && !overlay_retry_timer && IsIconic(root));
-    LONG initial_position = position.x;
-    while (position.x == initial_position && GetTickCount64() < deadline) {
-        pump_messages();
-        Sleep(10);
-    }
-    assert(position.x > initial_position && IsIconic(root));
-    ery_pet_stop();
+    InterlockedExchange(&overlay_failures, 1);
+    assert(ery_pet_update(0, 2, 500, roaming, pet_skin_dog, pet_home_none, 78, 0));
+    HWND walker = wait_for_overlay(NULL, 3000);
+    assert(walker && GetWindowThreadProcessId(walker, NULL) != GetCurrentThreadId());
+    RECT before, after;
+    assert(GetWindowRect(walker, &before));
+    Sleep(200);
+    assert(GetWindowRect(walker, &after) && after.left > before.left && IsIconic(root));
 
-    overlay_failures = 1;
-    assert(!ery_pet_update(0, 1, 500, roaming, pet_skin_dog, pet_home_none, 78, 0));
-    assert(!cat && overlay_retry_timer);
-    ery_pet_stop();
-    pump_messages();
-    assert(!cat && !overlay_retry_timer);
+    ery_pet_update(0, 2, 9000, roaming, pet_skin_dog, pet_home_kennel, 78, 0);
+    HWND kennel = wait_for_overlay(walker, 1000);
+    assert(kennel);
+    wait_for_visibility(walker, 0, 500);
+    wait_for_visibility(walker, 1, 2000);
+    wait_for_visibility(walker, 0, 3000);
+    assert(IsIconic(root) && IsWindowVisible(kennel));
+
+    ShowWindow(root, SW_RESTORE);
+    Sleep(200);
+    assert(!IsWindowVisible(walker));
+
+    ery_pet_shutdown();
+    assert(!IsWindow(walker) && !IsWindow(kennel));
     DestroyWindow(root);
 }
 #else
@@ -366,7 +385,7 @@ static void check_reminders(void) {
 
 int main(void) {
 #if defined(_WIN32) && defined(ERY_PET_NATIVE_SMOKE)
-    check_minimized_startup();
+    check_minimized_cross_screen();
 #endif
     check_clock_correction();
     check_home();

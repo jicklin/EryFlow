@@ -5,9 +5,11 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    cell::{Cell, RefCell},
     path::{Path, PathBuf},
-    rc::Rc,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -23,6 +25,8 @@ unsafe extern "C" {
         clickable: i32,
     ) -> i32;
     fn ery_pet_stop();
+    #[cfg(windows)]
+    fn ery_pet_shutdown();
     fn ery_pet_reminders_configure(rest_minutes: u32, water_minutes: u32, skin: i32) -> i32;
     fn ery_pet_theater_play(story: i32, role: i32, skin: i32, left: i32) -> i32;
     fn ery_pet_theater_stop();
@@ -33,17 +37,15 @@ unsafe extern "C" {
     fn ery_pet_set_news_badge(unread: i32);
 }
 
-thread_local! {
-    static TODO_WAKE: RefCell<Option<(eframe::egui::Context, Rc<Cell<bool>>)>> = const { RefCell::new(None) };
-}
+static TODO_WAKE: Mutex<Option<eframe::egui::Context>> = Mutex::new(None);
+static TODO_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn open_todo() {
-    TODO_WAKE.with(|wake| {
-        if let Some((ctx, pending)) = wake.borrow().as_ref() {
-            pending.set(true);
-            ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
-        }
-    });
+    TODO_REQUESTED.store(true, Ordering::Release);
+    let ctx = TODO_WAKE.lock().unwrap().clone();
+    if let Some(ctx) = ctx {
+        ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
+    }
 }
 
 pub fn todo_sprite(skin: PetSkin, reaction: i32) -> eframe::egui::ColorImage {
@@ -198,7 +200,6 @@ pub struct Pet {
     walk: bool,
     delivery: bool,
     clickable: bool,
-    todo_requested: Rc<Cell<bool>>,
     home: PetHome,
     home_side: PetHomeSide,
     overlay_requested: bool,
@@ -220,15 +221,13 @@ pub struct Pet {
 impl Pet {
     pub fn new(settings: &Settings, directory: &Path, ctx: &eframe::egui::Context) -> Self {
         let lounge_path = directory.join("pet-lounge.json");
-        let todo_requested = Rc::new(Cell::new(false));
-        TODO_WAKE.with(|wake| wake.replace(Some((ctx.clone(), todo_requested.clone()))));
+        *TODO_WAKE.lock().unwrap() = Some(ctx.clone());
         unsafe { ery_pet_set_todo_handler(Some(open_todo)) };
         Self {
             skin: settings.pet_skin,
             walk: settings.desktop_pet,
             delivery: settings.pet_delivery,
             clickable: settings.pet_clickable,
-            todo_requested,
             home: settings.pet_home,
             home_side: settings.pet_home_side,
             overlay_requested: false,
@@ -251,7 +250,7 @@ impl Pet {
     }
 
     pub fn take_todo_request(&self) -> bool {
-        self.todo_requested.replace(false)
+        TODO_REQUESTED.swap(false, Ordering::AcqRel)
     }
 
     fn theater_busy(&self) -> bool {
@@ -471,14 +470,18 @@ pub fn configure_reminders(mut reminders: PetReminders, skin: PetSkin) -> bool {
 
 impl Drop for Pet {
     fn drop(&mut self) {
-        TODO_WAKE.with(|wake| wake.replace(None));
+        *TODO_WAKE.lock().unwrap() = None;
         unsafe {
             ery_pet_set_todo_handler(None);
             ery_pet_lounge_set(0, 0);
             ery_pet_theater_stop();
             ery_pet_reminders_configure(0, 0, 0);
+            #[cfg(windows)]
+            ery_pet_shutdown();
+            #[cfg(target_os = "macos")]
             ery_pet_stop();
         };
+        TODO_REQUESTED.store(false, Ordering::Release);
     }
 }
 

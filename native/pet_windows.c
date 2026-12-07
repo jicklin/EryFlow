@@ -26,6 +26,18 @@ static POINT position;
 static POINT home_position;
 static const wchar_t cat_class[] = L"EryFlowDesktopCat";
 
+typedef struct {
+    int active, refresh, reset, shutdown;
+    int slot, count, mode, skin, home, home_percent, clickable, unread;
+    uint64_t elapsed, sampled_at;
+    void (*todo_handler)(void);
+} PetInput;
+
+static SRWLOCK input_lock = SRWLOCK_INIT;
+static PetInput pet_input;
+static int overlay_running = 1;
+static HANDLE pet_thread, pet_wake;
+
 static void fill_pixel(void *canvas, int col, int row, int width, int height, unsigned color) {
     RECT block = {col, row, col+width, row+height};
     SetDCBrushColor((HDC)canvas, RGB(color >> 16, (color >> 8) & 255, color & 255));
@@ -149,13 +161,13 @@ static void stop_overlay_retry(void) {
     }
 }
 
-void ery_pet_stop(void) {
+static void stop_pet_windows(void) {
     stop_overlay_retry();
     destroy_pet_windows();
     scene = (PetScene){0};
 }
 
-void ery_pet_set_news_badge(int unread) {
+static void set_news_badge(int unread) {
     if (news_badge == unread) return;
     news_badge = unread;
     if (home_window) InvalidateRect(home_window, NULL, FALSE);
@@ -188,19 +200,27 @@ static int create_pet_windows(void) {
 }
 
 static void CALLBACK retry_pet_windows(HWND window, UINT message, UINT_PTR timer, DWORD time) {
-    if (timer == overlay_retry_timer && create_pet_windows()) stop_overlay_retry();
+    if (timer == overlay_retry_timer && create_pet_windows()) {
+        stop_overlay_retry();
+        AcquireSRWLockExclusive(&input_lock);
+        overlay_running = 1;
+        ReleaseSRWLockExclusive(&input_lock);
+    }
 }
 
-int ery_pet_update(int slot, int count, uint64_t elapsed, int mode, int skin, int home, int home_percent, int clickable) {
-    int changed = pet_clickable != clickable;
-    pet_clickable = clickable;
-    if (!clickable) pat.ends = 0;
-    set_scene(&scene, slot, count, elapsed, mode, GetTickCount64());
-    scene.skin = skin;
-    scene.home = home;
-    scene.home_percent = home_percent;
-    if (!home && home_window) { DestroyWindow(home_window); home_window = NULL; }
-    if (cat && (!home || home_window)) {
+static int update_pet_windows(PetInput input) {
+    int changed = pet_clickable != input.clickable;
+    pet_clickable = input.clickable;
+    if (!pet_clickable) pat.ends = 0;
+    uint64_t now = GetTickCount64();
+    uint64_t delay = now - input.sampled_at;
+    uint64_t elapsed = UINT64_MAX - input.elapsed < delay ? UINT64_MAX : input.elapsed + delay;
+    set_scene(&scene, input.slot, input.count, elapsed, input.mode, now);
+    scene.skin = input.skin;
+    scene.home = input.home;
+    scene.home_percent = input.home_percent;
+    if (!scene.home && home_window) { DestroyWindow(home_window); home_window = NULL; }
+    if (cat && (!scene.home || home_window)) {
         if (changed) SendMessageW(cat, WM_TIMER, 1, 0);
         return 1;
     }
@@ -208,6 +228,113 @@ int ery_pet_update(int slot, int count, uint64_t elapsed, int mode, int skin, in
     if (create_pet_windows()) return 1;
     overlay_retry_timer = SetTimer(NULL, 0, 500, retry_pet_windows);
     return 0;
+}
+
+static DWORD WINAPI run_pet_windows(LPVOID wake_event) {
+    HANDLE wake = wake_event;
+    for (;;) {
+        DWORD result = MsgWaitForMultipleObjectsEx(1, &wake, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (result == WAIT_OBJECT_0) {
+            AcquireSRWLockExclusive(&input_lock);
+            PetInput input = pet_input;
+            pet_input.refresh = pet_input.reset = 0;
+            ReleaseSRWLockExclusive(&input_lock);
+            if (input.shutdown) break;
+            if (input.reset) stop_pet_windows();
+            pet_todo_handler = input.todo_handler;
+            set_news_badge(input.unread);
+            if (input.refresh || input.reset) {
+                int running = !input.active || update_pet_windows(input);
+                AcquireSRWLockExclusive(&input_lock);
+                overlay_running = running;
+                ReleaseSRWLockExclusive(&input_lock);
+            }
+        } else if (result != WAIT_OBJECT_0 + 1) {
+            break;
+        }
+        MSG message;
+        while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    stop_pet_windows();
+    pet_todo_handler = NULL;
+    AcquireSRWLockExclusive(&input_lock);
+    overlay_running = 0;
+    ReleaseSRWLockExclusive(&input_lock);
+    return 0;
+}
+
+static int start_pet_thread(void) {
+    if (pet_thread) return 1;
+    pet_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!pet_wake) return 0;
+    pet_thread = CreateThread(NULL, 0, run_pet_windows, pet_wake, 0, NULL);
+    if (!pet_thread) {
+        CloseHandle(pet_wake);
+        pet_wake = NULL;
+        return 0;
+    }
+    return 1;
+}
+
+int ery_pet_update(int slot, int count, uint64_t elapsed, int mode, int skin, int home, int home_percent, int clickable) {
+    if (!start_pet_thread()) return 0;
+    AcquireSRWLockExclusive(&input_lock);
+    pet_input.active = pet_input.refresh = 1;
+    pet_input.slot = slot;
+    pet_input.count = count;
+    pet_input.elapsed = elapsed;
+    pet_input.sampled_at = GetTickCount64();
+    pet_input.mode = mode;
+    pet_input.skin = skin;
+    pet_input.home = home;
+    pet_input.home_percent = home_percent;
+    pet_input.clickable = clickable;
+    int running = overlay_running;
+    ReleaseSRWLockExclusive(&input_lock);
+    SetEvent(pet_wake);
+    return running;
+}
+
+void ery_pet_stop(void) {
+    AcquireSRWLockExclusive(&input_lock);
+    pet_input.active = 0;
+    pet_input.reset = 1;
+    overlay_running = 1;
+    ReleaseSRWLockExclusive(&input_lock);
+    if (pet_wake) SetEvent(pet_wake);
+}
+
+void ery_pet_shutdown(void) {
+    if (pet_thread) {
+        AcquireSRWLockExclusive(&input_lock);
+        pet_input.shutdown = 1;
+        ReleaseSRWLockExclusive(&input_lock);
+        SetEvent(pet_wake);
+        WaitForSingleObject(pet_thread, INFINITE);
+        CloseHandle(pet_thread);
+        CloseHandle(pet_wake);
+        pet_thread = pet_wake = NULL;
+    }
+    pet_input = (PetInput){0};
+    overlay_running = 1;
+}
+
+void ery_pet_set_todo_handler(void (*handler)(void)) {
+    AcquireSRWLockExclusive(&input_lock);
+    pet_input.todo_handler = handler;
+    ReleaseSRWLockExclusive(&input_lock);
+    if (pet_wake) SetEvent(pet_wake);
+}
+
+void ery_pet_set_news_badge(int unread) {
+    AcquireSRWLockExclusive(&input_lock);
+    int changed = pet_input.unread != unread;
+    pet_input.unread = unread;
+    ReleaseSRWLockExclusive(&input_lock);
+    if (changed && pet_wake) SetEvent(pet_wake);
 }
 
 static LRESULT CALLBACK reminder_proc(HWND window, UINT message, WPARAM param, LPARAM data) {
