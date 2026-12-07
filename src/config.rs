@@ -51,6 +51,16 @@ impl Default for ClipPolicy {
 pub const HISTORY_LIMIT_MAX: usize = 1000;
 pub const HISTORY_CAPACITY_MIB_MAX: usize = 128;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(i32)]
+pub enum PetSkin {
+    #[default]
+    Cat = 0,
+    Dog = 1,
+    Ducks = 2,
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[repr(i32)]
@@ -59,6 +69,17 @@ pub enum PetHome {
     None = 0,
     Box = 1,
     Kennel = 2,
+    Cushion = 3,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(i32)]
+pub enum PetHomeSide {
+    Left = 22,
+    Center = 50,
+    #[default]
+    Right = 78,
 }
 
 pub const PET_REMINDER_MINUTES_MAX: u16 = 720;
@@ -119,8 +140,14 @@ pub struct Settings {
     pub locate_pointer: bool,
     pub desktop_pet: bool,
     pub pet_delivery: bool,
-    pub pet_dog: bool,
+    pub pet_skin: PetSkin,
+    pub pet_clickable: bool,
+    pub pet_theater_peer: bool,
+    pub pet_movers: bool,
+    pub pet_lounge: bool,
+    pub pet_cinema: bool,
     pub pet_home: PetHome,
+    pub pet_home_side: PetHomeSide,
     pub pet_reminders: PetReminders,
     pub receive_folder: String,
 }
@@ -153,8 +180,14 @@ impl Default for Settings {
             locate_pointer: true,
             desktop_pet: false,
             pet_delivery: false,
-            pet_dog: false,
+            pet_skin: PetSkin::Cat,
+            pet_clickable: false,
+            pet_theater_peer: false,
+            pet_movers: false,
+            pet_lounge: false,
+            pet_cinema: false,
             pet_home: PetHome::None,
+            pet_home_side: PetHomeSide::default(),
             pet_reminders: PetReminders::default(),
             receive_folder: String::new(),
         }
@@ -322,9 +355,14 @@ pub fn load_settings(path: &Path) -> Result<Settings> {
     };
     let value: serde_json::Value = serde_json::from_slice(&bytes)?;
     let legacy = value.get("pet_delivery").is_none();
+    let legacy_dog = value.get("pet_skin").is_none()
+        && value.get("pet_dog").and_then(serde_json::Value::as_bool) == Some(true);
     let mut settings: Settings = serde_json::from_value(value)?;
     if legacy {
         settings.pet_delivery = settings.desktop_pet;
+    }
+    if legacy_dog {
+        settings.pet_skin = PetSkin::Dog;
     }
     settings.pet_reminders.clamp_minutes();
     Ok(settings)
@@ -337,17 +375,54 @@ fn independent_pet_settings() -> Result<()> {
     let path = directory.path().join("settings.json");
     let fresh = load_settings(&path)?;
     assert_eq!((fresh.desktop_pet, fresh.pet_delivery), (false, false));
+    assert!(!fresh.pet_clickable);
     for walk in [true, false] {
         fs::write(&path, serde_json::json!({"desktop_pet": walk}).to_string())?;
         let mut settings = load_settings(&path)?;
         assert_eq!((settings.desktop_pet, settings.pet_delivery), (walk, walk));
+        assert!(!settings.pet_clickable);
         for delivery in [true, false] {
             settings.pet_delivery = delivery;
+            settings.pet_clickable = delivery;
             save(&path, &settings)?;
             let loaded = load_settings(&path)?;
             assert_eq!((loaded.desktop_pet, loaded.pet_delivery), (walk, delivery));
+            assert_eq!(loaded.pet_clickable, delivery);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn pet_skin_upgrades_legacy_dog_and_saves_ducks() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("settings.json");
+    fs::write(&path, r#"{"pet_dog":true}"#)?;
+    let mut settings = load_settings(&path)?;
+    assert_eq!(settings.pet_skin, PetSkin::Dog);
+    fs::write(&path, r#"{"pet_dog":true,"pet_skin":"cat"}"#)?;
+    assert_eq!(load_settings(&path)?.pet_skin, PetSkin::Cat);
+    settings.pet_skin = PetSkin::Ducks;
+    save(&path, &settings)?;
+    assert_eq!(load_settings(&path)?.pet_skin, PetSkin::Ducks);
+    Ok(())
+}
+
+#[test]
+fn pet_home_keeps_previous_location_and_saves_new_choices() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("settings.json");
+    fs::write(&path, r#"{"desktop_pet":true,"pet_home":"kennel"}"#)?;
+    let mut settings = load_settings(&path)?;
+    assert!(settings.pet_home == PetHome::Kennel);
+    assert!(settings.pet_home_side == PetHomeSide::Right);
+
+    settings.pet_home = PetHome::Cushion;
+    settings.pet_home_side = PetHomeSide::Left;
+    save(&path, &settings)?;
+    let loaded = load_settings(&path)?;
+    assert!(loaded.pet_home == PetHome::Cushion);
+    assert!(loaded.pet_home_side == PetHomeSide::Left);
     Ok(())
 }
 

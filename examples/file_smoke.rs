@@ -14,7 +14,7 @@ mod transfer;
 #[path = "../src/wire.rs"]
 mod wire;
 use config::{Peer, Role, Settings};
-use network::{Media, Network};
+use network::{ClientLatency, Media, Network};
 use std::{
     fs,
     sync::Arc,
@@ -41,6 +41,8 @@ fn main() -> anyhow::Result<()> {
     drop(server);
     let mut host_settings = Settings {
         desktop_pet: true,
+        pet_movers: true,
+        pet_cinema: true,
         bind: "127.0.0.1".into(),
         name: "host".into(),
         data_port,
@@ -51,11 +53,14 @@ fn main() -> anyhow::Result<()> {
         }],
         ..Default::default()
     };
-    let hostnet = Network::start(host_settings.clone(), &host, Arc::new(Media::default()))?;
-    let connect = |name: &str, id: &identity::Identity| {
+    let hostnet = Network::start(host_settings.clone(), &host, Arc::new(Media::default()), 0)?;
+    let connect = |name: &str, id: &identity::Identity, lounge_stock| {
         Network::start(
             Settings {
                 desktop_pet: name == "alpha",
+                pet_movers: name == "alpha",
+                pet_lounge: name == "alpha",
+                pet_cinema: name == "alpha",
                 role: Role::Client,
                 name: name.into(),
                 host: "127.0.0.1".into(),
@@ -65,9 +70,10 @@ fn main() -> anyhow::Result<()> {
             },
             id,
             Arc::new(Media::default()),
+            lounge_stock,
         )
     };
-    let alpha = connect("alpha", &a)?;
+    let alpha = connect("alpha", &a, wire::Furniture::Sofa.bit())?;
     let applicant = Settings {
         role: Role::Client,
         name: "beta".into(),
@@ -102,11 +108,23 @@ fn main() -> anyhow::Result<()> {
         }
         assert_eq!(result.recv_timeout(Duration::from_secs(5))?.is_ok(), accept);
     }
-    let beta = connect("beta", &b)?;
+    let beta = connect("beta", &b, 0)?;
     wait(|| alpha.file_targets().contains(&"beta".into()))?;
     wait(|| matches!(alpha.pet_route(), Some((0, 2, _))))?;
     assert!(matches!(hostnet.pet_route(), Some((1, 2, _))));
     assert!(beta.pet_route().is_none());
+    for name in ["alpha", "beta"] {
+        wait(|| {
+            hostnet
+                .client_connection(name)
+                .is_some_and(|connection| matches!(connection.latency, ClientLatency::Measured(_)))
+        })?;
+        let connection = hostnet.client_connection(name).unwrap();
+        assert!(connection.address.ip().is_loopback());
+        assert!(!connection.uptime.is_zero());
+    }
+    assert!(alpha.client_connection("host").is_none());
+    println!("PASS: data latency, connection IP and uptime for both clients");
     let src = root.join("movie.mp4");
     let dir = root.join("received");
     fs::create_dir(&dir)?;
@@ -182,5 +200,60 @@ fn main() -> anyhow::Result<()> {
         }
     }
     println!("PASS: relay, consent, >8 MiB transfer, no overwrite, refusal");
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        use wire::Furniture;
+        wait(|| hostnet.pet_movers_ready())?;
+        assert!(hostnet.pet_cinema_ready());
+        assert_eq!(
+            hostnet.send_pet_move(Furniture::Sofa),
+            Some((Furniture::Chair, false))
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let network::Event::PetMove(furniture, left, _) = alpha
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))?
+            {
+                assert_eq!((furniture, left), (Furniture::Chair, false));
+                break;
+            }
+        }
+        alpha.set_lounge_stock(Furniture::STOCK_MASK);
+        wait(|| !hostnet.pet_movers_ready())?;
+        assert_eq!(hostnet.send_pet_move(Furniture::Sofa), None);
+        assert_eq!(hostnet.send_pet_cinema(), Some(false));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if matches!(
+                alpha
+                    .events
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))?,
+                network::Event::PetCinema(_)
+            ) {
+                break;
+            }
+        }
+        drop(alpha);
+        wait(|| !hostnet.file_targets().iter().any(|name| name == "alpha"))?;
+        assert!(hostnet.client_connection("alpha").is_none());
+        assert!(!hostnet.pet_cinema_ready());
+        assert_eq!(hostnet.send_pet_cinema(), None);
+        let empty = connect("alpha", &a, 0)?;
+        wait(|| hostnet.pet_movers_ready())?;
+        assert!(!hostnet.pet_cinema_ready());
+        empty.set_lounge_stock(Furniture::Sofa.bit());
+        wait(|| hostnet.pet_cinema_ready())?;
+        drop(empty);
+        wait(|| !hostnet.file_targets().iter().any(|name| name == "alpha"))?;
+        let _restored = connect("alpha", &a, Furniture::Sofa.bit() | Furniture::Chair.bit())?;
+        wait(|| hostnet.pet_movers_ready())?;
+        assert_eq!(
+            hostnet.send_pet_move(Furniture::Sofa),
+            Some((Furniture::Lamp, false))
+        );
+        println!("PASS: lounge inventory update, no duplicate delivery, reconnect");
+        println!("PASS: cinema needs a ready sofa, reaches paired client, stops on disconnect");
+    }
     Ok(())
 }

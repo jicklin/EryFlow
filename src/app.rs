@@ -3,6 +3,7 @@ use crate::{
     clipboard::{self, History, Outcome, Worker},
     config::{self, Peer, Role, Settings},
     deskflow::{self, Engine},
+    favorites::Favorites,
     identity::Identity,
     network::{Event, Media, Network},
     screen::ScreenCapture,
@@ -37,6 +38,8 @@ unsafe extern "C" {
 }
 
 pub fn run() -> Result<()> {
+    #[cfg(windows)]
+    let selected_file = crate::shell_send::selected_file()?;
     let directory = config::data_dir()?;
     fs::create_dir_all(&directory)?;
     let lock = OpenOptions::new()
@@ -48,7 +51,7 @@ pub fn run() -> Result<()> {
     if let Err(error) = fs2::FileExt::try_lock_exclusive(&lock) {
         #[cfg(windows)]
         if error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
-            && crate::tray::activate_instance(&directory)?
+            && crate::tray::activate_instance(&directory, selected_file.as_deref())?
         {
             return Ok(());
         }
@@ -101,6 +104,8 @@ pub fn run() -> Result<()> {
                 &creation.egui_ctx,
             );
             #[cfg(any(windows, target_os = "macos"))]
+            app.update_pet_overlay();
+            #[cfg(any(windows, target_os = "macos"))]
             match crate::tray::Tray::new(creation) {
                 Ok(tray) => app.tray = Some(tray),
                 Err(error) => app.report(format!("无法显示托盘图标：{error:#}")),
@@ -114,6 +119,10 @@ pub fn run() -> Result<()> {
             if let Some(error) = history_error {
                 app.report(error);
             }
+            #[cfg(windows)]
+            if let Some(path) = selected_file {
+                app.open_file_send(path);
+            }
             Ok(Box::new(app))
         }),
     )
@@ -124,9 +133,18 @@ pub fn run() -> Result<()> {
 enum Page {
     Files,
     Devices,
+    Inbox,
     Settings,
     Clipboard,
     Logs,
+}
+
+pub(crate) fn inbox_label(count: usize) -> String {
+    if count == 0 {
+        "设备收件箱".into()
+    } else {
+        format!("设备收件箱（{count}）")
+    }
 }
 
 struct Active {
@@ -145,6 +163,12 @@ struct App {
     list_thumbnails: crate::clip_preview::ListThumbnails,
     #[cfg(any(windows, target_os = "macos"))]
     pet: crate::pet::Pet,
+    #[cfg(any(windows, target_os = "macos"))]
+    pet_todo: crate::pet_todo::Panel,
+    #[cfg(any(windows, target_os = "macos"))]
+    pet_news: crate::pet_news::Panel,
+    #[cfg(any(windows, target_os = "macos"))]
+    pet_home_preview: Option<((config::PetHome, config::PetSkin), egui::TextureHandle)>,
     pair_inbox: VecDeque<crate::network::PairRequest>,
     pair_result: Option<(String, String, mpsc::Receiver<Result<()>>)>,
     audio_outputs: Vec<String>,
@@ -168,6 +192,11 @@ struct App {
     settings: Settings,
     identity: Identity,
     history: History,
+    favorites: Option<Favorites>,
+    clip_tab: ClipTab,
+    favorite_query: String,
+    favorite_draft: Option<FavoriteDraft>,
+    delete_favorite: Option<usize>,
     desktop: Option<Worker>,
     pending_poll: Option<(bool, Option<std::sync::Weak<()>>)>,
     history_save: Option<std::thread::JoinHandle<Result<()>>>,
@@ -211,6 +240,22 @@ struct QuickPanel {
     generation: u64,
     copying: bool,
     error: String,
+    tab: ClipTab,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ClipTab {
+    #[default]
+    History,
+    Favorites,
+}
+
+#[derive(Default)]
+struct FavoriteDraft {
+    editing: Option<usize>,
+    name: String,
+    text: String,
+    error: String,
 }
 
 #[derive(Default)]
@@ -237,11 +282,18 @@ impl App {
         let (status_tx, status_rx) = mpsc::channel();
         let loaded_records =
             config::load::<Vec<crate::transfer::Record>>(&directory.join("file-transfers.json"));
+        let loaded_favorites = Favorites::load(&directory);
         let mut app = Self {
             hover_preview: Default::default(),
             list_thumbnails: Default::default(),
             #[cfg(any(windows, target_os = "macos"))]
-            pet: crate::pet::Pet::new(&settings),
+            pet: crate::pet::Pet::new(&settings, &directory, ctx),
+            #[cfg(any(windows, target_os = "macos"))]
+            pet_todo: crate::pet_todo::Panel::new(&directory),
+            #[cfg(any(windows, target_os = "macos"))]
+            pet_news: crate::pet_news::Panel::new(&directory),
+            #[cfg(any(windows, target_os = "macos"))]
+            pet_home_preview: None,
             pair_inbox: VecDeque::new(),
             pair_result: None,
             audio_outputs: Vec::new(),
@@ -265,6 +317,11 @@ impl App {
             settings,
             identity,
             history,
+            favorites: None,
+            clip_tab: ClipTab::History,
+            favorite_query: String::new(),
+            favorite_draft: None,
+            delete_favorite: None,
             desktop: None,
             pending_poll: None,
             history_save: None,
@@ -299,10 +356,14 @@ impl App {
             }
             Err(error) => app.report(format!("无法读取文件传输历史：{error:#}")),
         }
+        match loaded_favorites {
+            Ok(favorites) => app.favorites = Some(favorites),
+            Err(error) => app.report(format!("无法读取剪贴板收藏，未覆盖原文件：{error:#}")),
+        }
         app.configure_discovery();
         app.configure_locator();
         #[cfg(any(windows, target_os = "macos"))]
-        if !crate::pet::configure_reminders(app.settings.pet_reminders, app.settings.pet_dog) {
+        if !crate::pet::configure_reminders(app.settings.pet_reminders, app.settings.pet_skin) {
             app.report("无法启动宠物提醒，可在设置中重新保存后重试。");
         }
         match Worker::start() {
@@ -327,6 +388,23 @@ impl App {
         self.note = note.into();
         self.log(self.note.clone());
     }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn update_pet_overlay(&mut self) {
+        match self
+            .pet
+            .update(self.active.as_ref().map(|active| &active.network))
+        {
+            Some(crate::pet::OverlayNotice::Retrying) => {
+                self.log("桌面宠物窗口创建失败，正在自动重试。".into());
+            }
+            Some(crate::pet::OverlayNotice::Recovered) => {
+                self.log("桌面宠物窗口已恢复。".into());
+            }
+            None => {}
+        }
+    }
+
     fn log(&mut self, message: String) {
         if self.logs.len() >= 300 {
             self.logs.pop_front();
@@ -345,7 +423,16 @@ impl App {
         self.save()?;
         let settings = self.settings.clone();
         let media = Arc::new(Media::default());
-        let network = Network::start(settings.clone(), &self.identity, media.clone())?;
+        #[cfg(any(windows, target_os = "macos"))]
+        let lounge_stock = self.pet.lounge_stock();
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let lounge_stock = 0;
+        let network = Network::start(
+            settings.clone(),
+            &self.identity,
+            media.clone(),
+            lounge_stock,
+        )?;
         let engine = Engine::start(&settings, &self.directory, &self.identity)?;
         let playback = if settings.audio && settings.role == Role::Server {
             match audio::playback(
@@ -395,7 +482,7 @@ impl App {
         #[cfg(any(windows, target_os = "macos"))]
         {
             self.pet.configure(&self.settings);
-            if !crate::pet::configure_reminders(self.settings.pet_reminders, self.settings.pet_dog)
+            if !crate::pet::configure_reminders(self.settings.pet_reminders, self.settings.pet_skin)
             {
                 self.log("无法启动宠物提醒，可在设置中重新保存后重试。".into());
             }
@@ -643,7 +730,10 @@ impl App {
                             .iter()
                             .any(|pending| pending.pin == request.pin)
                     {
-                        self.report(format!("{} 请求配对，请核对客户端指纹。", request.name));
+                        self.report(format!(
+                            "{} 请求配对，请到设备收件箱核对指纹。",
+                            request.name
+                        ));
                         self.pair_inbox.push_back(request);
                     } else {
                         let _ = request.reply.send(false);
@@ -666,6 +756,30 @@ impl App {
                         self.mirror(None);
                     }
                     self.report(format!("{name}：{error}"));
+                }
+                Event::PetTheater(story, received) => {
+                    #[cfg(any(windows, target_os = "macos"))]
+                    if let Err(error) = self.pet.join_theater(story, received) {
+                        self.log(format!("宠物短剧串演失败：{error:#}"));
+                    }
+                    #[cfg(not(any(windows, target_os = "macos")))]
+                    let _ = (story, received);
+                }
+                Event::PetMove(furniture, left, received) => {
+                    #[cfg(any(windows, target_os = "macos"))]
+                    if let Err(error) = self.pet.join_move(furniture, left, received) {
+                        self.log(format!("像素搬家队无法显示：{error:#}"));
+                    }
+                    #[cfg(not(any(windows, target_os = "macos")))]
+                    let _ = (furniture, left, received);
+                }
+                Event::PetCinema(received) => {
+                    #[cfg(any(windows, target_os = "macos"))]
+                    if let Err(error) = self.pet.join_cinema(received) {
+                        self.log(format!("跨屏放映室无法显示：{error:#}"));
+                    }
+                    #[cfg(not(any(windows, target_os = "macos")))]
+                    let _ = received;
                 }
                 Event::Clipboard(origin, clip) => {
                     if self.settings.history
@@ -782,6 +896,7 @@ impl App {
                 self.quick = QuickPanel {
                     open: !self.quick.open,
                     focus: true,
+                    tab: self.quick.tab,
                     generation: self.quick.generation.wrapping_add(1),
                     ..Default::default()
                 };
@@ -897,6 +1012,8 @@ impl App {
         if visible.peek().is_none() {
             ui.weak("暂无传输记录。历史仅保存在本机，最多 100 条。");
         }
+        #[cfg(any(windows, target_os = "macos"))]
+        let mut reveal = None;
         for record in visible {
             ui.separator();
             ui.horizontal_wrapped(|ui| {
@@ -906,6 +1023,16 @@ impl App {
                     crate::transfer::Outcome::Stopped => "已中止",
                     crate::transfer::Outcome::Failed => "失败",
                 });
+                #[cfg(any(windows, target_os = "macos"))]
+                if record.outcome == crate::transfer::Outcome::Saved {
+                    if let Some(path) = &record.local_path {
+                        if ui.small_button("在文件管理器中显示").clicked() {
+                            reveal = Some(path.clone());
+                        }
+                    } else {
+                        ui.weak("未记录本机路径");
+                    }
+                }
             });
             ui.weak(format!(
                 "{} {}   ·   {}   ·   {}",
@@ -915,19 +1042,54 @@ impl App {
                 age(record.timestamp)
             ));
         }
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(path) = reveal {
+            let status = self.status_tx.clone();
+            let ctx = ui.ctx().clone();
+            if let Err(error) = std::thread::Builder::new()
+                .name("reveal-transfer-file".into())
+                .spawn(move || {
+                    if let Err(error) = crate::file_manager::reveal(&path) {
+                        let _ = status.send(format!("无法显示传输文件：{error:#}"));
+                        ctx.request_repaint_of(ViewportId::ROOT);
+                    }
+                })
+            {
+                self.report(format!("无法启动文件定位任务：{error}"));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn open_file_send(&mut self, path: String) {
+        self.page = Page::Files;
+        self.file_source = path;
+        self.file_target.clear();
+        let message = if self.active.is_none() {
+            "已选中文件，请先启动连接，再选择接收电脑。"
+        } else {
+            "已选中文件，请选择接收电脑并点击「请求发送」。"
+        };
+        self.report(message);
     }
 
     fn file_composer(&mut self, ui: &mut egui::Ui) {
         use crate::transfer::Command;
         let Some(active) = &self.active else {
+            if !self.file_source.is_empty() {
+                ui.label(format!("已选文件：{}", self.file_source));
+            }
             ui.label("请先启动连接。");
             return;
         };
-        let network = &active.network;
-        let view = network.files.view();
-        let targets = network.file_targets();
+        let view = active.network.files.view();
+        if view.pending {
+            self.pending_file(ui, &view);
+            return;
+        }
         let mut action = None;
         if !view.active {
+            let targets = active.network.file_targets();
             ui.strong("发送文件");
             if !targets.contains(&self.file_target) {
                 self.file_target.clear();
@@ -997,77 +1159,101 @@ impl App {
                 view.name,
                 file_size(view.size)
             ));
-            if view.pending {
-                if !self
-                    .folder_offer
-                    .as_ref()
-                    .is_some_and(|(peer, id)| peer == &view.peer && *id == view.id)
-                {
-                    self.file_folder = self.settings.default_receive_folder();
-                    self.folder_offer = Some((view.peer.clone(), view.id));
-                }
-                ui.label("本次保存目录（可临时修改，不覆盖同名文件）");
-                ui.horizontal(|ui| {
-                    ui.text_edit_singleline(&mut self.file_folder);
-                    #[cfg(any(windows, target_os = "macos"))]
-                    if ui.button("选择目录…").clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .set_title("选择接收目录")
-                            .pick_folder()
-                    {
-                        self.file_folder = path.display().to_string();
-                    }
-                });
-                if ui.button("接收并保存").clicked() {
-                    action = Some(Command::Accept(
-                        view.peer.clone(),
-                        view.id,
-                        self.file_folder.clone().into(),
+            ui.label(format!(
+                "{} {} / {}",
+                if view.received {
+                    "已写入"
+                } else {
+                    "对方已确认"
+                },
+                file_size(view.done),
+                file_size(view.size)
+            ));
+            if let Some(started) = view.started
+                && view.done > 0
+            {
+                let elapsed = started.elapsed().as_secs_f64();
+                if elapsed >= 0.25 {
+                    ui.weak(format!(
+                        "平均速度：{:.1} MiB/s",
+                        view.done as f64 / 1_048_576.0 / elapsed
                     ));
                 }
-            } else {
-                ui.label(format!(
-                    "{} {} / {}",
-                    if view.received {
-                        "已写入"
-                    } else {
-                        "对方已确认"
-                    },
-                    file_size(view.done),
-                    file_size(view.size)
-                ));
-                if let Some(started) = view.started
-                    && view.done > 0
-                {
-                    let elapsed = started.elapsed().as_secs_f64();
-                    if elapsed >= 0.25 {
-                        ui.weak(format!(
-                            "平均速度：{:.1} MiB/s",
-                            view.done as f64 / 1_048_576.0 / elapsed
-                        ));
-                    }
-                }
-                ui.add(
-                    egui::ProgressBar::new((view.done as f64 / view.size.max(1) as f64) as f32)
-                        .show_percentage(),
-                );
             }
-            if ui
-                .button(if view.pending {
-                    "拒绝"
-                } else {
-                    "取消传输"
-                })
-                .clicked()
-            {
+            ui.add(
+                egui::ProgressBar::new((view.done as f64 / view.size.max(1) as f64) as f32)
+                    .show_percentage(),
+            );
+            if ui.button("取消传输").clicked() {
                 action = Some(Command::Cancel(view.peer.clone(), view.id));
             }
         }
         ui.label(view.status);
-        if let Some(action) = action
-            && let Err(error) = network.files.submit(action)
+        if let Some(action) = action {
+            self.submit_file(action);
+        }
+    }
+
+    fn pending_file(&mut self, ui: &mut egui::Ui, view: &crate::transfer::View) -> bool {
+        use crate::transfer::Command;
+        if !self
+            .folder_offer
+            .as_ref()
+            .is_some_and(|(peer, id)| peer == &view.peer && *id == view.id)
         {
-            self.report(error.to_string());
+            self.file_folder = self.settings.default_receive_folder();
+            self.folder_offer = Some((view.peer.clone(), view.id));
+        }
+        ui.strong(&view.name);
+        ui.label(format!("来自 {}  ·  {}", view.peer, file_size(view.size)));
+        ui.label("本次保存目录（不会覆盖同名文件）");
+        ui.horizontal(|ui| {
+            ui.text_edit_singleline(&mut self.file_folder);
+            #[cfg(any(windows, target_os = "macos"))]
+            if ui.button("选择目录…").clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_title("选择接收目录")
+                    .pick_folder()
+            {
+                self.file_folder = path.display().to_string();
+            }
+        });
+        let mut action = None;
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !self.file_folder.trim().is_empty(),
+                    egui::Button::new("接收并保存"),
+                )
+                .clicked()
+            {
+                action = Some(Command::Accept(
+                    view.peer.clone(),
+                    view.id,
+                    self.file_folder.clone().into(),
+                ));
+            }
+            if ui.button("拒绝").clicked() {
+                action = Some(Command::Cancel(view.peer.clone(), view.id));
+            }
+        });
+        ui.weak(&view.status);
+        action.is_some_and(|action| {
+            let accepting = matches!(action, Command::Accept(..));
+            self.submit_file(action) && accepting
+        })
+    }
+
+    fn submit_file(&mut self, action: crate::transfer::Command) -> bool {
+        let Some(active) = &self.active else {
+            return false;
+        };
+        match active.network.files.submit(action) {
+            Ok(()) => true,
+            Err(error) => {
+                self.report(error.to_string());
+                false
+            }
         }
     }
 
@@ -1463,36 +1649,60 @@ impl App {
         active.settings = settings;
         drop(active.engine.take());
         match Engine::start(&active.settings, &self.directory, &self.identity) {
-            Ok(engine) => active.engine = Some(engine),
+            Ok(engine) => {
+                active.engine = Some(engine);
+                self.report(format!("已接受 {name} 的配对申请。"));
+            }
             Err(error) => self.report(format!("已配对，但键鼠未启动：{error:#}")),
         }
         Ok(())
     }
 
-    fn pairing_dialog(&mut self, ctx: &Gui) {
-        let Some(request) = self.pair_inbox.front() else {
-            return;
-        };
+    fn inbox_page(&mut self, ui: &mut egui::Ui, file: Option<&crate::transfer::View>) {
+        heading(ui, "设备收件箱", "集中处理设备配对申请和待接收文件。");
+        ui.heading("待接收文件");
+        if let Some(view) = file.filter(|view| view.pending) {
+            let accepting = ui
+                .push_id((&view.peer, view.id), |ui| {
+                    ui.group(|ui| self.pending_file(ui, view)).inner
+                })
+                .inner;
+            if accepting {
+                self.page = Page::Files;
+            }
+        } else {
+            ui.weak("没有待接收文件。");
+        }
+        if ui.link("查看传输进度与历史 →").clicked() {
+            self.page = Page::Files;
+        }
+        ui.add_space(15.0);
+        ui.heading("配对申请");
+        if self.pair_inbox.is_empty() {
+            ui.weak("没有待处理的配对申请。");
+        } else {
+            ui.label("请在申请方电脑上核对指纹，确认是你正在添加的设备。");
+            ui.weak("接受后会保存配对并短暂重连键鼠，现有数据连接不受影响。");
+        }
         let mut choice = None;
-        egui::Window::new("新设备请求配对")
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.strong(&request.name);
-                ui.label("请与客户端本机指纹核对，确认是你正在添加的电脑。");
-                ui.monospace(&request.pin);
-                ui.weak("接受会保存配对并短暂重连键鼠；现有数据连接不会中断。");
-                ui.horizontal(|ui| {
-                    if ui.button("拒绝").clicked() {
-                        choice = Some(false);
-                    }
-                    if ui.button("已核对，接受配对").clicked() {
-                        choice = Some(true);
-                    }
+        for (index, request) in self.pair_inbox.iter().enumerate() {
+            ui.push_id(&request.pin, |ui| {
+                ui.group(|ui| {
+                    ui.strong(&request.name);
+                    ui.monospace(&request.pin);
+                    ui.horizontal(|ui| {
+                        if ui.button("已核对，接受配对").clicked() {
+                            choice = Some((index, true));
+                        }
+                        if ui.button("拒绝").clicked() {
+                            choice = Some((index, false));
+                        }
+                    });
                 });
             });
-        if let Some(accept) = choice
-            && let Some(request) = self.pair_inbox.pop_front()
+        }
+        if let Some((index, accept)) = choice
+            && let Some(request) = self.pair_inbox.remove(index)
         {
             let mut approved = false;
             if accept && !request.reply.is_closed() {
@@ -1500,6 +1710,10 @@ impl App {
                     Ok(()) => approved = true,
                     Err(error) => self.report(format!("无法接受配对：{error:#}")),
                 }
+            } else if accept {
+                self.report("配对申请已过期，请对方重新发起。");
+            } else {
+                self.report(format!("已拒绝 {} 的配对申请。", request.name));
             }
             let _ = request.reply.send(approved);
         }
@@ -1632,13 +1846,33 @@ impl App {
                     );
                 });
                 let input = self.input_connected.contains(&peer.name);
-                let data = self.connected.contains(&peer.name);
-                ui.label(format!(
-                    "键鼠：{}　　数据：{}",
-                    if input { "已连接" } else { "未连接" },
-                    if data { "已连接" } else { "未连接" }
-                ));
-                if data
+                let connection = self.active.as_ref()
+                    .and_then(|active| active.network.client_connection(&peer.name));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(if input { "键鼠：已连接" } else { "键鼠：未连接" });
+                    ui.label(if connection.is_some() { "数据：已连接" } else { "数据：未连接" });
+                    if let Some(connection) = &connection {
+                        use crate::network::ClientLatency;
+                        let latency = match connection.latency {
+                            ClientLatency::Measured(rtt) if rtt < Duration::from_millis(1) => "< 1 ms".into(),
+                            ClientLatency::Measured(rtt) => format!("{:.0} ms", rtt.as_secs_f64() * 1000.0),
+                            ClientLatency::Unsupported => "客户端版本不支持".into(),
+                            ClientLatency::Measuring => "测量中…".into(),
+                            ClientLatency::NoRecentReply => "近期无探测响应".into(),
+                        };
+                        ui.label(format!("数据延迟：{latency}"))
+                            .on_hover_text("EryFlow 加密数据通道的往返时间（RTT），不是键鼠、音频或屏幕镜像的端到端延迟。");
+                    }
+                });
+                if let Some(connection) = &connection {
+                    ui.horizontal_wrapped(|ui| {
+                        let seconds = connection.uptime.as_secs();
+                        ui.weak(format!("对端 IP：{}", connection.address.ip()))
+                            .on_hover_text(format!("数据连接对端：{}", connection.address));
+                        ui.weak(format!("已连接：{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60));
+                    });
+                }
+                if connection.is_some()
                     && let Some(active) = &self.active
                     && active.settings.audio
                 {
@@ -1769,11 +2003,101 @@ impl App {
         }
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
+    fn pet_home_settings(&mut self, ui: &mut egui::Ui) {
+        use config::{PetHome, PetHomeSide};
+        ui.group(|ui| {
+            ui.strong("宠物小窝");
+            ui.horizontal_wrapped(|ui| {
+                for (label, home) in [
+                    ("不放", PetHome::None),
+                    ("纸箱", PetHome::Box),
+                    ("木屋", PetHome::Kennel),
+                    ("软垫", PetHome::Cushion),
+                ] {
+                    ui.selectable_value(&mut self.settings.pet_home, home, label);
+                }
+            });
+            let home = self.settings.pet_home;
+            if home != PetHome::None {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("桌面底边");
+                    for (label, side) in [
+                        ("靠左", PetHomeSide::Left),
+                        ("居中", PetHomeSide::Center),
+                        ("靠右", PetHomeSide::Right),
+                    ] {
+                        ui.selectable_value(&mut self.settings.pet_home_side, side, label);
+                    }
+                });
+                let key = (home, self.settings.pet_skin);
+                if self
+                    .pet_home_preview
+                    .as_ref()
+                    .is_none_or(|(previous, _)| *previous != key)
+                {
+                    self.pet_home_preview = Some((
+                        key,
+                        ui.ctx().load_texture(
+                            "pet-home-preview",
+                            crate::pet::home_sprite(key.0, key.1),
+                            egui::TextureOptions::NEAREST,
+                        ),
+                    ));
+                }
+                if let Some((_, preview)) = &self.pet_home_preview {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.image((preview.id(), vec2(108.0, 72.0)));
+                        ui.weak("休息预览 · 保存后应用到本机");
+                    });
+                }
+            }
+        });
+    }
+
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         heading(ui, "设置", "屏幕、音频和剪贴板权限按本机分别设置。");
         ui.group(|ui| self.shortcut_settings(ui));
         #[cfg(any(windows, target_os = "macos"))]
         ui.group(|ui| self.pet_reminder_settings(ui));
+        #[cfg(any(windows, target_os = "macos"))]
+        ui.group(|ui| {
+            if ui.button("打开宠物待办").clicked() {
+                self.pet_todo.open();
+            }
+            if ui.button("打开宠物小报").clicked() {
+                self.pet_news.open();
+            }
+            ui.weak("也可从托盘打开，或右键点击正在散步的宠物。");
+        });
+        #[cfg(any(windows, target_os = "macos"))]
+        ui.group(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("宠物短剧");
+                if ui.button("摸鱼半分钟").clicked() {
+                    self.play_pet_theater();
+                }
+            });
+            ui.weak("点一下播放一段无声短剧，不需要开启散步。");
+            ui.add_enabled_ui(self.active.is_none(), |ui| {
+                ui.checkbox(&mut self.settings.pet_theater_peer, "与已配对电脑串演")
+                    .on_hover_text(
+                        "两端开启并保存，重新连接后可一起演；没有可用的搭档就播单机版。",
+                    );
+                ui.checkbox(&mut self.settings.pet_movers, "像素搬家队（跨屏彩蛋）")
+                    .on_hover_text(
+                        "两端开启并保存后重新连接。不用点击，搬家队会偶尔在屏幕边缘出现。",
+                    );
+                if self.settings.role == Role::Client {
+                    ui.checkbox(&mut self.settings.pet_lounge, "宠物休息室（保留搬来的家具）")
+                        .on_hover_text("和主机一起开启搬家队，家具会在本机逐件留下。关闭休息室只隐藏，不会清空家具。");
+                }
+                ui.add_enabled_ui(self.settings.role == Role::Server || self.settings.pet_lounge, |ui| {
+                    ui.checkbox(&mut self.settings.pet_cinema, "跨屏放映室（无声默片）")
+                        .on_hover_text("两端开启并保存后重新连接。客户端休息室有沙发时，会偶尔自动放映。");
+                });
+            });
+        });
         if self.active.is_some() {
             ui.label("运行中。停止连接后可修改下方设置。");
         }
@@ -1783,22 +2107,21 @@ impl App {
                 #[cfg(any(windows, target_os = "macos"))]
                 ui.checkbox(&mut self.settings.locate_pointer, "双击 Ctrl 找鼠标");
                 #[cfg(any(windows, target_os = "macos"))]
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    use config::PetSkin;
                     ui.label("宠物外观");
-                    ui.selectable_value(&mut self.settings.pet_dog, false, "小猫");
-                    ui.selectable_value(&mut self.settings.pet_dog, true, "小狗");
+                    ui.selectable_value(&mut self.settings.pet_skin, PetSkin::Cat, "小猫");
+                    ui.selectable_value(&mut self.settings.pet_skin, PetSkin::Dog, "小狗");
+                    ui.selectable_value(&mut self.settings.pet_skin, PetSkin::Ducks, "鸭子一家")
+                        .on_hover_text("大鸭领着三只小鸭散步，偶尔低头啄一啄或蹦跳追队。");
                 });
                 #[cfg(any(windows, target_os = "macos"))]
                 ui.checkbox(&mut self.settings.desktop_pet, "日常散步");
                 #[cfg(any(windows, target_os = "macos"))]
                 ui.add_enabled_ui(self.settings.desktop_pet, |ui| {
-                    use config::PetHome;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("宠物小窝");
-                        for (label, home) in [("不放", PetHome::None), ("纸箱", PetHome::Box), ("木屋", PetHome::Kennel)] {
-                            ui.selectable_value(&mut self.settings.pet_home, home, label);
-                        }
-                    });
+                    ui.checkbox(&mut self.settings.pet_clickable, "宠物可点击（摸摸头）")
+                        .on_hover_text("左键摸摸头，右键打开宠物待办。小窝、提醒和送信动画仍可穿透点击。");
+                    self.pet_home_settings(ui);
                 });
                 #[cfg(any(windows, target_os = "macos"))]
                 ui.checkbox(&mut self.settings.pet_delivery, "文件传输送信动画");
@@ -1988,6 +2311,16 @@ impl App {
     }
 
     #[cfg(any(windows, target_os = "macos"))]
+    fn play_pet_theater(&mut self) {
+        if let Err(error) = self.pet.play_theater(
+            self.active.as_ref().map(|active| &active.network),
+            &self.directory,
+        ) {
+            self.report(format!("{error:#}"));
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
     fn pet_reminder_settings(&mut self, ui: &mut egui::Ui) {
         ui.strong("宠物提醒");
         ui.weak("仅在本机提醒。无需开启散步，主窗口收起后也会继续计时。");
@@ -2018,7 +2351,7 @@ impl App {
             let result = config::load_settings(&path).and_then(|mut saved| {
                 saved.pet_reminders = reminders;
                 config::save(&path, &saved)?;
-                Ok(crate::pet::configure_reminders(reminders, saved.pet_dog))
+                Ok(crate::pet::configure_reminders(reminders, saved.pet_skin))
             });
             match result {
                 Ok(true) => self.report("宠物提醒设置已保存"),
@@ -2115,9 +2448,18 @@ impl App {
     fn clipboard_page(&mut self, ui: &mut egui::Ui) {
         heading(
             ui,
-            "剪贴板历史",
-            "搜索、置顶，或双击条目复制。全局快捷面板的热键可在设置中修改。",
+            "剪贴板",
+            "整理历史和常用片段。全局快捷面板的热键可在设置中修改。",
         );
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.clip_tab, ClipTab::History, "历史记录");
+            ui.selectable_value(&mut self.clip_tab, ClipTab::Favorites, "收藏夹");
+        });
+        ui.add_space(8.0);
+        if self.clip_tab == ClipTab::Favorites {
+            self.favorites_page(ui);
+            return;
+        }
         ui.horizontal(|ui| {
             let search = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
@@ -2152,6 +2494,149 @@ impl App {
         });
         let indices = Self::history_matches(&self.history, &self.query);
         self.history_rows(ui, indices);
+    }
+
+    fn favorites_page(&mut self, ui: &mut egui::Ui) {
+        let Some(favorites) = &mut self.favorites else {
+            ui.label("收藏夹读取失败，原文件未覆盖。请查看运行日志。");
+            return;
+        };
+        ui.weak("纯文本片段仅保存在本机，不受历史容量或清空操作影响。");
+        if let Some(draft) = &mut self.favorite_draft {
+            ui.group(|ui| {
+                ui.strong(if draft.editing.is_some() {
+                    "编辑片段"
+                } else {
+                    "新建片段"
+                });
+                let name = ui.add(
+                    egui::TextEdit::singleline(&mut draft.name)
+                        .hint_text("给片段起个名字")
+                        .char_limit(80),
+                );
+                if !name.has_focus() && ui.memory(|memory| memory.focused().is_none()) {
+                    name.request_focus();
+                }
+                ui.add(
+                    egui::TextEdit::multiline(&mut draft.text)
+                        .hint_text("输入常用命令、SQL 或其他文本")
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(4)
+                        .char_limit(crate::favorites::MAX_TEXT_BYTES),
+                );
+                if !draft.error.is_empty() {
+                    ui.colored_label(Color32::LIGHT_RED, &draft.error);
+                }
+            });
+            let mut close = false;
+            let mut saved = false;
+            ui.horizontal(|ui| {
+                if ui.button("保存片段").clicked() {
+                    match favorites.put(&self.directory, draft.editing, &draft.name, &draft.text) {
+                        Ok(()) => {
+                            close = true;
+                            saved = true;
+                        }
+                        Err(error) => draft.error = format!("{error:#}"),
+                    }
+                }
+                close |= ui.button("取消").clicked();
+            });
+            if close {
+                self.favorite_draft = None;
+            }
+            if saved {
+                self.favorite_query.clear();
+                self.report("片段已保存到收藏夹。");
+            }
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.favorite_query)
+                    .desired_width(310.0)
+                    .hint_text("搜索片段名称或内容"),
+            );
+            if ui.button("新建片段").clicked() {
+                self.favorite_draft = Some(FavoriteDraft::default());
+                self.delete_favorite = None;
+            }
+        });
+        let matches = favorites.matches(&self.favorite_query);
+        if matches.is_empty() {
+            ui.label(if favorites.entries().is_empty() {
+                "还没有收藏。可以新建片段，也可以从历史记录收藏文本。"
+            } else {
+                "没有匹配的收藏。"
+            });
+        }
+        let mut copy = None;
+        let mut remove = None;
+        for index in matches {
+            let favorite = &favorites.entries()[index];
+            ui.group(|ui| {
+                ui.strong(&favorite.name);
+                ui.weak(Self::text_summary(&favorite.text))
+                    .on_hover_ui(|ui| Self::favorite_preview(ui, &favorite.text));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("复制").clicked() {
+                        copy = Some(favorite.clip());
+                    }
+                    if ui.small_button("编辑").clicked() {
+                        self.favorite_draft = Some(FavoriteDraft {
+                            editing: Some(index),
+                            name: favorite.name.clone(),
+                            text: favorite.text.to_string(),
+                            ..Default::default()
+                        });
+                        self.delete_favorite = None;
+                    }
+                    if self.delete_favorite == Some(index) {
+                        if ui.small_button("确认删除").clicked() {
+                            remove = Some(index);
+                        }
+                        if ui.small_button("取消").clicked() {
+                            self.delete_favorite = None;
+                        }
+                    } else if ui.small_button("删除").clicked() {
+                        self.delete_favorite = Some(index);
+                    }
+                });
+            });
+        }
+        if let Some(index) = remove {
+            match favorites.remove(&self.directory, index) {
+                Ok(()) => {
+                    self.delete_favorite = None;
+                    self.report("已删除收藏片段。");
+                }
+                Err(error) => self.report(format!("无法删除收藏：{error:#}")),
+            }
+        }
+        if let Some(clip) = copy {
+            self.copy_clip(clip);
+        }
+    }
+
+    fn favorite_preview(ui: &mut egui::Ui, text: &str) {
+        ui.set_max_width(420.0);
+        let sample: String = text.chars().take(800).collect();
+        ui.label(RichText::new(&sample).monospace());
+        if sample.len() < text.len() {
+            ui.weak("预览已截断，复制时保留完整内容。");
+        }
+    }
+
+    fn copy_clip(&mut self, clip: Arc<crate::wire::Clip>) {
+        match self
+            .desktop
+            .as_ref()
+            .context("无法打开系统剪贴板")
+            .and_then(|worker| worker.copy(clip, None))
+        {
+            Ok(()) => self.report("正在复制到系统剪贴板…"),
+            Err(error) => self.report(format!("复制失败：{error:#}")),
+        }
     }
 
     fn history_matches(history: &History, search: &str) -> Vec<usize> {
@@ -2208,12 +2693,22 @@ impl App {
             egui::TopBottomPanel::top("quick-search").show(panel, |ui| {
                 ui.horizontal(|ui| {
                     ui.strong("快捷剪贴板");
-                    ui.weak(format!("{} 条历史", self.history.entries.len()));
+                    let previous = self.quick.tab;
+                    ui.selectable_value(&mut self.quick.tab, ClipTab::History, "历史");
+                    ui.selectable_value(&mut self.quick.tab, ClipTab::Favorites, "收藏夹");
+                    if previous != self.quick.tab {
+                        self.quick.selected = 0;
+                        self.quick.focus = true;
+                        self.quick.error.clear();
+                    }
                 });
                 let search = ui.add(
                     egui::TextEdit::singleline(&mut self.quick.query)
                         .desired_width(f32::INFINITY)
-                        .hint_text("搜索内容、文件名、类型或设备"),
+                        .hint_text(match self.quick.tab {
+                            ClipTab::History => "搜索内容、文件名、类型或设备",
+                            ClipTab::Favorites => "搜索收藏名称或内容",
+                        }),
                 );
                 if self.quick.focus {
                     panel.send_viewport_cmd(ViewportCommand::Focus);
@@ -2233,7 +2728,14 @@ impl App {
                     ui.weak("↑ ↓ 选择　Enter / 单击复制　Esc 关闭");
                 }
             });
-            let indices = Self::history_matches(&self.history, &self.quick.query);
+            let tab = self.quick.tab;
+            let indices = match tab {
+                ClipTab::History => Self::history_matches(&self.history, &self.quick.query),
+                ClipTab::Favorites => self
+                    .favorites
+                    .as_ref()
+                    .map_or_else(Vec::new, |items| items.matches(&self.quick.query)),
+            };
             let down = panel.input(|input| input.key_pressed(egui::Key::ArrowDown));
             let up = panel.input(|input| input.key_pressed(egui::Key::ArrowUp));
             let last = indices.len().saturating_sub(1);
@@ -2250,10 +2752,18 @@ impl App {
                 .flatten();
             egui::CentralPanel::default().show(panel, |ui| {
                 if indices.is_empty() {
-                    ui.weak(if self.history.entries.is_empty() {
-                        "还没有历史记录"
-                    } else {
-                        "没有匹配的结果"
+                    ui.weak(match tab {
+                        ClipTab::History if self.history.entries.is_empty() => "还没有历史记录",
+                        ClipTab::Favorites if self.favorites.is_none() => "无法读取收藏夹",
+                        ClipTab::Favorites
+                            if self
+                                .favorites
+                                .as_ref()
+                                .is_some_and(|items| items.entries().is_empty()) =>
+                        {
+                            "还没有收藏，请在主窗口添加片段"
+                        }
+                        _ => "没有匹配的结果",
                     });
                     return;
                 }
@@ -2269,6 +2779,32 @@ impl App {
                 scroll.show_rows(ui, row_height, indices.len(), |ui, rows| {
                     for row in rows {
                         let index = indices[row];
+                        if tab == ClipTab::Favorites {
+                            let Some(favorite) = self
+                                .favorites
+                                .as_ref()
+                                .and_then(|items| items.entries().get(index))
+                            else {
+                                continue;
+                            };
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), row_height],
+                                    egui::Button::new(format!(
+                                        "{}  ·  {}",
+                                        favorite.name,
+                                        Self::text_summary(&favorite.text)
+                                    ))
+                                    .selected(row == self.quick.selected)
+                                    .truncate(),
+                                )
+                                .on_hover_ui(|ui| Self::favorite_preview(ui, &favorite.text))
+                                .clicked()
+                            {
+                                pick = Some(index);
+                            }
+                            continue;
+                        }
                         let entry = &self.history.entries[index];
                         let pin = if entry.pinned { "★ " } else { "" };
                         let label = if entry.clip.kind == ClipKind::Image {
@@ -2301,19 +2837,27 @@ impl App {
                     }
                 });
             });
-            if let Some(index) = pick
-                && !self.quick.copying
+            if !self.quick.copying
+                && let Some(clip) = pick.and_then(|index| match tab {
+                    ClipTab::History => self
+                        .history
+                        .entries
+                        .get(index)
+                        .map(|entry| entry.clip.clone()),
+                    ClipTab::Favorites => self
+                        .favorites
+                        .as_ref()?
+                        .entries()
+                        .get(index)
+                        .map(|entry| entry.clip()),
+                })
             {
                 match self
                     .desktop
                     .as_ref()
                     .context("无法打开系统剪贴板")
-                    .and_then(|worker| {
-                        worker.quick_copy(
-                            self.history.entries[index].clip.clone(),
-                            self.quick.generation,
-                        )
-                    }) {
+                    .and_then(|worker| worker.quick_copy(clip, self.quick.generation))
+                {
                     Ok(()) => self.quick.copying = true,
                     Err(error) => self.quick.error = format!("复制失败：{error:#}"),
                 }
@@ -2338,6 +2882,7 @@ impl App {
             .input(|input| input.key_pressed(egui::Key::Enter))
             .then_some(indices[self.selected]);
         let mut remove = None;
+        let mut favorite = None;
         for (row, index) in indices.into_iter().enumerate() {
             let entry = &mut self.history.entries[index];
             let snippet = Self::history_preview(entry);
@@ -2366,6 +2911,18 @@ impl App {
                     if ui.small_button("复制").clicked() {
                         copy = Some(index);
                     }
+                    if entry.clip.kind == ClipKind::Text
+                        && self.favorites.is_some()
+                        && ui
+                            .add_enabled(
+                                entry.clip.data.len() <= crate::favorites::MAX_TEXT_BYTES,
+                                egui::Button::new("收藏…").small(),
+                            )
+                            .on_disabled_hover_text("每条收藏最多 64 KiB")
+                            .clicked()
+                    {
+                        favorite = Some(index);
+                    }
                     if ui
                         .small_button(if entry.pinned {
                             "取消置顶"
@@ -2393,13 +2950,24 @@ impl App {
                 );
             });
         }
-        if let Some(index) = copy
-            && let Some(desktop) = &mut self.desktop
-        {
-            match desktop.copy(self.history.entries[index].clip.clone(), None) {
-                Ok(()) => self.report("正在复制到系统剪贴板…"),
-                Err(error) => self.report(format!("复制失败：{error:#}")),
-            }
+        if let Some(index) = copy {
+            self.copy_clip(self.history.entries[index].clip.clone());
+        }
+        if let Some(index) = favorite {
+            let text = String::from_utf8_lossy(&self.history.entries[index].clip.data);
+            self.favorite_draft = Some(FavoriteDraft {
+                name: text
+                    .split_whitespace()
+                    .flat_map(|word| word.chars().chain([' ']))
+                    .take(32)
+                    .collect::<String>()
+                    .trim_end()
+                    .into(),
+                text: text.into_owned(),
+                ..Default::default()
+            });
+            self.delete_favorite = None;
+            self.clip_tab = ClipTab::Favorites;
         }
         if let Some(index) = remove {
             self.history.entries.remove(index);
@@ -2428,12 +2996,15 @@ impl App {
                 })
                 .unwrap_or_else(|_| "无效的文件记录".into()),
             ClipKind::Html => crate::html_text::summary(&String::from_utf8_lossy(&entry.clip.data)),
-            ClipKind::Text => String::from_utf8_lossy(&entry.clip.data)
-                .split_whitespace()
-                .flat_map(|word| word.chars().chain([' ']))
-                .take(94)
-                .collect(),
+            ClipKind::Text => Self::text_summary(&String::from_utf8_lossy(&entry.clip.data)),
         }
+    }
+
+    fn text_summary(text: &str) -> String {
+        text.split_whitespace()
+            .flat_map(|word| word.chars().chain([' ']))
+            .take(94)
+            .collect()
     }
 }
 
@@ -2456,27 +3027,68 @@ impl Drop for App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &Gui, frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        if let Some(path) = crate::shell_send::take_file() {
+            self.open_file_send(path);
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        }
         #[cfg(any(windows, target_os = "macos"))]
         if let Some(tray) = &self.tray {
             tray.handle_close(ctx);
+            if tray.take_inbox_request() {
+                self.page = Page::Inbox;
+            }
+            if tray.take_pet_todo_request() {
+                self.pet_todo.open();
+            }
+            if tray.take_pet_news_request() {
+                self.pet_news.open();
+            }
+            if tray.take_theater_request() {
+                self.play_pet_theater();
+            }
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Err(error) = self
+            .pet
+            .update_lounge(self.active.as_ref().map(|active| &active.network))
+        {
+            self.log(format!("宠物休息室：{error:#}"));
         }
         self.tick(ctx);
         #[cfg(any(windows, target_os = "macos"))]
-        if !self
+        if let Err(error) = self
             .pet
-            .update(self.active.as_ref().map(|active| &active.network))
+            .update_movers(self.active.as_ref().map(|active| &active.network))
         {
-            self.report("无法显示桌面宠物，可在设置中保存后重试。");
+            self.log(format!("像素搬家队无法显示：{error:#}"));
         }
-        self.pairing_dialog(ctx);
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Err(error) = self
+            .pet
+            .update_cinema(self.active.as_ref().map(|active| &active.network))
+        {
+            self.log(format!("跨屏放映室无法显示：{error:#}"));
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        self.update_pet_overlay();
         let compact = ctx.screen_rect().width() < 940.0;
-        let pending_file = self
+        let file = self
             .active
             .as_ref()
-            .is_some_and(|active| active.network.files.view().pending);
+            .map(|active| active.network.files.view());
+        let pending_file = file.as_ref().is_some_and(|view| view.pending);
+        let inbox_count = self.pair_inbox.len() + usize::from(pending_file);
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(tray) = &mut self.tray {
+            tray.update_inbox_count(inbox_count);
+        }
+        let inbox = inbox_label(inbox_count);
         let pages = [
             (Page::Devices, "设备与布局"),
-            (Page::Clipboard, "剪贴板历史"),
+            (Page::Inbox, inbox.as_str()),
+            (Page::Clipboard, "剪贴板"),
             (
                 Page::Files,
                 if pending_file {
@@ -2594,6 +3206,7 @@ impl eframe::App for App {
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.page {
                         Page::Devices => self.devices(ui, file_drag_position(ctx, frame)),
+                        Page::Inbox => self.inbox_page(ui, file.as_ref()),
                         Page::Files => self.files_page(ui),
                         Page::Settings => self.settings_page(ui),
                         Page::Clipboard => self.clipboard_page(ui),
@@ -2610,6 +3223,22 @@ impl eframe::App for App {
             });
         self.fullscreen(ctx);
         self.quick_panel(ctx);
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            if self.pet.take_todo_request() {
+                self.pet_todo.open();
+            }
+            self.pet_news.tick(ctx);
+            let unread = self.pet_news.unread();
+            crate::pet::set_news_badge(unread > 0);
+            if let Some(tray) = &mut self.tray {
+                tray.update_pet_news_count(unread);
+            }
+            if self.pet_todo.show(ctx, self.settings.pet_skin, unread) {
+                self.pet_news.open();
+            }
+            self.pet_news.show(ctx);
+        }
         self.shortcut_dialog(ctx);
         ctx.request_repaint_after(if self.mirror_target.is_some() {
             Duration::from_millis(30)

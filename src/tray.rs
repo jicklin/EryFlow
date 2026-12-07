@@ -12,6 +12,14 @@ use tray_icon::{
 pub struct Tray {
     icon: TrayIcon,
     quitting: Arc<AtomicBool>,
+    theater_requested: Arc<AtomicBool>,
+    pet_todo_requested: Arc<AtomicBool>,
+    pet_news_requested: Arc<AtomicBool>,
+    pet_news_item: MenuItem,
+    pet_news_count: usize,
+    inbox_requested: Arc<AtomicBool>,
+    inbox_item: MenuItem,
+    inbox_count: usize,
 }
 
 #[cfg(windows)]
@@ -41,14 +49,16 @@ pub fn mark_instance(
 ) -> Result<()> {
     use windows_sys::Win32::UI::WindowsAndMessaging::SetPropW;
     let key = window_key(directory)?;
-    if unsafe { SetPropW(root_handle(creation)? as _, key.as_ptr(), 1usize as _) } == 0 {
+    let window = root_handle(creation)? as _;
+    crate::shell_send::listen(window, &creation.egui_ctx)?;
+    if unsafe { SetPropW(window, key.as_ptr(), 1usize as _) } == 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(())
 }
 
 #[cfg(windows)]
-pub fn activate_instance(directory: &std::path::Path) -> Result<bool> {
+pub fn activate_instance(directory: &std::path::Path, selected_file: Option<&str>) -> Result<bool> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetPropW};
     let key = window_key(directory)?;
     for _ in 0..30 {
@@ -66,6 +76,9 @@ pub fn activate_instance(directory: &std::path::Path) -> Result<bool> {
                 break;
             }
             if !unsafe { GetPropW(window, key.as_ptr()) }.is_null() {
+                if let Some(path) = selected_file {
+                    crate::shell_send::forward(window, path)?;
+                }
                 show_native(window as isize);
                 return Ok(true);
             }
@@ -114,12 +127,31 @@ impl Tray {
         let window = root_handle(creation)?;
         let menu = Menu::new();
         menu.append(&MenuItem::with_id("show", "显示主窗口", true, None))?;
+        let inbox_item = MenuItem::with_id("inbox", "设备收件箱", true, None);
+        menu.append(&inbox_item)?;
+        menu.append(&MenuItem::with_id("pet-todo", "宠物待办", true, None))?;
+        let pet_news_item = MenuItem::with_id("pet-news", "宠物小报", true, None);
+        menu.append(&pet_news_item)?;
+        menu.append(&MenuItem::with_id(
+            "pet-theater",
+            "摸鱼半分钟 · 宠物短剧",
+            true,
+            None,
+        ))?;
         menu.append(&MenuItem::with_id("hide", "隐藏到托盘", true, None))?;
         menu.append(&MenuItem::with_id("quit", "退出 EryFlow", true, None))?;
         let pixels = crate::icon::status()?;
         let (width, height) = pixels.dimensions();
         let quitting = Arc::new(AtomicBool::new(false));
         let exit = quitting.clone();
+        let theater_requested = Arc::new(AtomicBool::new(false));
+        let play = theater_requested.clone();
+        let pet_todo_requested = Arc::new(AtomicBool::new(false));
+        let todo = pet_todo_requested.clone();
+        let pet_news_requested = Arc::new(AtomicBool::new(false));
+        let news = pet_news_requested.clone();
+        let inbox_requested = Arc::new(AtomicBool::new(false));
+        let inbox = inbox_requested.clone();
         let menu_ctx = ctx.clone();
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| match event.id.as_ref() {
             "show" => show(
@@ -127,8 +159,28 @@ impl Tray {
                 #[cfg(windows)]
                 window,
             ),
+            "inbox" => {
+                inbox.store(true, Ordering::Release);
+                show(
+                    &menu_ctx,
+                    #[cfg(windows)]
+                    window,
+                );
+            }
             "hide" => {
                 menu_ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(false))
+            }
+            "pet-theater" => {
+                play.store(true, Ordering::Release);
+                menu_ctx.request_repaint_of(ViewportId::ROOT);
+            }
+            "pet-todo" => {
+                todo.store(true, Ordering::Release);
+                menu_ctx.request_repaint_of(ViewportId::ROOT);
+            }
+            "pet-news" => {
+                news.store(true, Ordering::Release);
+                menu_ctx.request_repaint_of(ViewportId::ROOT);
             }
             "quit" => {
                 exit.store(true, Ordering::Release);
@@ -167,7 +219,52 @@ impl Tray {
             .with_tooltip("EryFlow")
             .with_icon(Icon::from_rgba(pixels.into_raw(), width, height)?)
             .build()?;
-        Ok(Self { icon, quitting })
+        Ok(Self {
+            icon,
+            quitting,
+            theater_requested,
+            pet_todo_requested,
+            pet_news_requested,
+            pet_news_item,
+            pet_news_count: 0,
+            inbox_requested,
+            inbox_item,
+            inbox_count: 0,
+        })
+    }
+
+    pub fn take_theater_request(&self) -> bool {
+        self.theater_requested.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn take_pet_todo_request(&self) -> bool {
+        self.pet_todo_requested.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn take_pet_news_request(&self) -> bool {
+        self.pet_news_requested.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn update_pet_news_count(&mut self, count: usize) {
+        if count != self.pet_news_count {
+            self.pet_news_count = count;
+            self.pet_news_item.set_text(if count == 0 {
+                "宠物小报".into()
+            } else {
+                format!("宠物小报（{count} 条未读）")
+            });
+        }
+    }
+
+    pub fn take_inbox_request(&self) -> bool {
+        self.inbox_requested.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn update_inbox_count(&mut self, count: usize) {
+        if self.inbox_count != count {
+            self.inbox_count = count;
+            self.inbox_item.set_text(crate::app::inbox_label(count));
+        }
     }
 
     pub fn handle_close(&self, ctx: &Context) {

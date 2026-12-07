@@ -1,4 +1,4 @@
-#ifndef Payload
+﻿#ifndef Payload
   #error Pass /DPayload=<portable directory>
 #endif
 #ifndef Arch
@@ -24,6 +24,7 @@ SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
+ChangesAssociations=yes
 #if Arch == "arm64"
 ArchitecturesAllowed=arm64
 #else
@@ -38,3 +39,9 @@ Source: "{#Payload}\THIRD_PARTY.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{userprograms}\EryFlow"; Filename: "{app}\EryFlow.exe"
+
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\*\shell\EryFlow.SendFile"; ValueType: string; ValueName: "MUIVerb"; ValueData: "通过 EryFlow 发送"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\*\shell\EryFlow.SendFile"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\EryFlow.exe,0"
+Root: HKCU; Subkey: "Software\Classes\*\shell\EryFlow.SendFile"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"
+Root: HKCU; Subkey: "Software\Classes\*\shell\EryFlow.SendFile\command"; ValueType: string; ValueData: """{app}\EryFlow.exe"" --send-file ""%1"""

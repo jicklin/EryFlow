@@ -2,14 +2,19 @@ use crate::{
     config::{ClipPolicy, Role, Settings, normalize_pin},
     identity::{Identity, fingerprint},
     transfer::{Command, Transfers},
-    wire::{self, Clip, FileMsg, Packet},
+    wire::{self, Clip, FileMsg, Furniture, Packet, PetStory},
 };
 use anyhow::{Context, Result, ensure};
 use rustls::pki_types::ServerName;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, mpsc},
-    time::Duration,
+    net::SocketAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -23,6 +28,8 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 const VERSION: u16 = 3;
 const PET_ALPN: &[u8] = b"eryflow-pet/1";
 const DEADLINE: Duration = Duration::from_secs(10);
+const LATENCY_INTERVAL: Duration = Duration::from_secs(3);
+const LATENCY_FRESHNESS: Duration = Duration::from_secs(9);
 
 fn trusted_names(settings: &Settings) -> HashMap<String, String> {
     settings
@@ -39,6 +46,9 @@ pub enum Event {
     Disconnected(String),
     Clipboard(String, Arc<Clip>),
     ScreenError(String, String),
+    PetTheater(PetStory, Instant),
+    PetMove(Furniture, bool, Instant),
+    PetCinema(Instant),
 }
 
 pub struct PairRequest {
@@ -108,6 +118,12 @@ pub struct Media {
 #[derive(Clone)]
 struct Link {
     pet: bool,
+    effects: PetEffects,
+    address: SocketAddr,
+    connected_at: Instant,
+    latency: Option<Arc<Mutex<LatencyProbe>>>,
+    effect_out: queue::Sender<(Packet, Instant)>,
+    lounge: Option<Arc<AtomicU8>>,
     id: u64,
     out: queue::Sender<Packet>,
     media: queue::Sender<Packet>,
@@ -115,9 +131,113 @@ struct Link {
     screen_requested: watch::Sender<bool>,
     policy: ClipPolicy,
 }
+
+#[derive(Clone, Copy)]
+struct PetEffects {
+    theater: bool,
+    movers: bool,
+    cinema: bool,
+    peer_lounge: Option<u8>,
+}
+
+struct PeerHello {
+    name: String,
+    effects: PetEffects,
+    latency_probe: bool,
+}
+
+pub struct ClientConnection {
+    pub address: SocketAddr,
+    pub uptime: Duration,
+    pub latency: ClientLatency,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClientLatency {
+    Unsupported,
+    Measuring,
+    NoRecentReply,
+    Measured(Duration),
+}
+
+#[derive(Default)]
+struct LatencyProbe {
+    sequence: u64,
+    pending: Option<(u64, Instant)>,
+    latest: Option<(Duration, Instant)>,
+}
+
+impl LatencyProbe {
+    fn start(&mut self, now: Instant) -> Option<u64> {
+        if self
+            .pending
+            .is_some_and(|(_, sent_at)| now.saturating_duration_since(sent_at) < LATENCY_FRESHNESS)
+        {
+            return None;
+        }
+        self.sequence = self.sequence.wrapping_add(1);
+        self.pending = Some((self.sequence, now));
+        Some(self.sequence)
+    }
+
+    fn reply(&mut self, sequence: u64, now: Instant) {
+        if let Some((expected, sent_at)) = self.pending
+            && sequence == expected
+        {
+            self.pending = None;
+            let rtt = now.saturating_duration_since(sent_at);
+            if rtt < LATENCY_FRESHNESS {
+                self.latest = Some((rtt, now));
+            }
+        }
+    }
+
+    fn status(&self, now: Instant, connected_at: Instant) -> ClientLatency {
+        match self.latest {
+            Some((rtt, sampled_at))
+                if now.saturating_duration_since(sampled_at) < LATENCY_FRESHNESS =>
+            {
+                ClientLatency::Measured(rtt)
+            }
+            None if now.saturating_duration_since(connected_at) < LATENCY_FRESHNESS => {
+                ClientLatency::Measuring
+            }
+            _ => ClientLatency::NoRecentReply,
+        }
+    }
+}
+
+#[cfg(test)]
+mod latency_tests {
+    use super::*;
+
+    #[test]
+    fn measures_matching_replies_and_expires_stale_samples() {
+        let start = Instant::now();
+        let mut probe = LatencyProbe::default();
+        let first = probe.start(start).unwrap();
+        let rtt = Duration::from_millis(25);
+        probe.reply(first + 1, start + rtt);
+        assert_eq!(probe.status(start + rtt, start), ClientLatency::Measuring);
+        assert!(probe.start(start + LATENCY_INTERVAL).is_none());
+        probe.reply(first, start + rtt);
+        let sample = ClientLatency::Measured(rtt);
+        assert_eq!(probe.status(start + rtt, start), sample);
+
+        let second = probe.start(start + LATENCY_INTERVAL).unwrap();
+        assert_ne!(first, second);
+        probe.reply(first, start + LATENCY_INTERVAL + rtt);
+        assert_eq!(probe.status(start + LATENCY_INTERVAL + rtt, start), sample);
+        let late = start + LATENCY_INTERVAL + LATENCY_FRESHNESS;
+        probe.reply(second, late);
+        assert_eq!(probe.status(late, start), ClientLatency::NoRecentReply);
+        assert!(probe.start(late).is_some());
+    }
+}
 type Links = Arc<Mutex<HashMap<String, Link>>>;
 
 struct Session {
+    lounge_stock: watch::Sender<u8>,
     pet_epoch: std::time::Instant,
     pet_layout: Mutex<Vec<crate::config::Peer>>,
     pet_clock: Mutex<Option<(u8, u8, u64, std::time::Instant)>>,
@@ -141,7 +261,31 @@ pub struct Network {
     worker: Option<std::thread::JoinHandle<()>>,
 }
 impl Network {
-    pub fn start(settings: Settings, identity: &Identity, media: Arc<Media>) -> Result<Self> {
+    pub fn client_connection(&self, name: &str) -> Option<ClientConnection> {
+        if self.session.settings.role != Role::Server {
+            return None;
+        }
+        let links = self.session.links.lock().unwrap();
+        let link = links.get(name)?;
+        let now = Instant::now();
+        Some(ClientConnection {
+            address: link.address,
+            uptime: now.saturating_duration_since(link.connected_at),
+            latency: link
+                .latency
+                .as_ref()
+                .map_or(ClientLatency::Unsupported, |probe| {
+                    probe.lock().unwrap().status(now, link.connected_at)
+                }),
+        })
+    }
+
+    pub fn start(
+        settings: Settings,
+        identity: &Identity,
+        media: Arc<Media>,
+        lounge_stock: u8,
+    ) -> Result<Self> {
         let mut server = (settings.role == Role::Server)
             .then(|| {
                 identity.server(
@@ -187,6 +331,7 @@ impl Network {
             )
         });
         let session = Arc::new(Session {
+            lounge_stock: watch::channel(lounge_stock).0,
             pet_epoch: std::time::Instant::now(),
             pet_layout: Mutex::new(settings.peers.clone()),
             pet_clock: Mutex::new(None),
@@ -315,7 +460,119 @@ impl Network {
     pub fn media_sender(&self) -> MediaSender {
         MediaSender(self.session.clone())
     }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn send_pet_theater(&self, story: PetStory) -> bool {
+        let links = self.session.links.lock().unwrap();
+        links
+            .iter()
+            .filter(|(_, link)| link.effects.theater)
+            .min_by_key(|(name, _)| *name)
+            .is_some_and(|(_, link)| {
+                link.effect_out
+                    .try_send((Packet::PetTheater(story), Instant::now()))
+                    .is_ok()
+            })
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn pet_movers_ready(&self) -> bool {
+        self.with_pet_peer(Link::can_receive_furniture, |_, _| ())
+            .is_some()
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn pet_cinema_ready(&self) -> bool {
+        self.with_pet_peer(Link::can_show_cinema, |_, _| ())
+            .is_some()
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn send_pet_cinema(&self) -> Option<bool> {
+        self.with_pet_peer(Link::can_show_cinema, |peer, link| {
+            link.effect_out
+                .try_send((Packet::PetCinema, Instant::now()))
+                .ok()?;
+            Some(peer.x < 0)
+        })
+        .flatten()
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn set_lounge_stock(&self, stock: u8) {
+        self.session.lounge_stock.send_if_modified(|current| {
+            if *current == stock {
+                return false;
+            }
+            *current = stock;
+            true
+        });
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn send_pet_move(&self, preferred: Furniture) -> Option<(Furniture, bool)> {
+        self.with_pet_peer(Link::can_receive_furniture, |peer, link| {
+            let furniture = match &link.lounge {
+                Some(stock) => preferred.missing_from(stock.load(Ordering::Relaxed))?,
+                None => preferred,
+            };
+            let left = peer.x < 0;
+            link.effect_out
+                .try_send((Packet::PetMove { furniture, left }, Instant::now()))
+                .ok()?;
+            Some((furniture, left))
+        })
+        .flatten()
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn with_pet_peer<T>(
+        &self,
+        eligible: impl Fn(&Link) -> bool,
+        action: impl FnOnce(&crate::config::Peer, &Link) -> T,
+    ) -> Option<T> {
+        if self.session.settings.role != Role::Server {
+            return None;
+        }
+        let layout = self.session.pet_layout.lock().unwrap();
+        let links = self.session.links.lock().unwrap();
+        layout
+            .iter()
+            .filter_map(|peer| {
+                let link = links.get(&peer.name)?;
+                eligible(link).then_some((peer, link))
+            })
+            .min_by_key(|(peer, _)| {
+                (
+                    i32::from(peer.x).abs() + i32::from(peer.y).abs(),
+                    peer.y,
+                    peer.x,
+                    &peer.name,
+                )
+            })
+            .map(|(peer, link)| action(peer, link))
+    }
 }
+
+#[cfg(any(windows, target_os = "macos"))]
+impl Link {
+    fn can_receive_furniture(&self) -> bool {
+        self.effects.movers
+            && self
+                .lounge
+                .as_ref()
+                .is_none_or(|stock| stock.load(Ordering::Relaxed) != Furniture::STOCK_MASK)
+    }
+
+    fn can_show_cinema(&self) -> bool {
+        self.effects.cinema
+            && self
+                .lounge
+                .as_ref()
+                .is_some_and(|stock| stock.load(Ordering::Relaxed) & Furniture::Sofa.bit() != 0)
+    }
+}
+
 impl Drop for Network {
     fn drop(&mut self) {
         let _ = self.stop.send(true);
@@ -416,7 +673,7 @@ impl Session {
         loop {
             tokio::select! {
                 result = listener.accept(), if tasks.len() < 20 => {
-                    let (socket, _) = result?;
+                    let (socket, address) = result?;
                     let session = self.clone(); let identity = identity.clone();
                     tasks.spawn(async move {
                         let result = async {
@@ -429,10 +686,10 @@ impl Session {
                             let cert = tls.get_ref().1.peer_certificates().and_then(|list| list.first()).context("缺少设备证书")?;
                             let pin = fingerprint(cert);
                             let expected = names.get(&pin).context("设备未配对")?;
-                            let name = session.hello(&mut tls).await?;
-                            ensure!(&name == expected, "证书对应的设备名应为 {expected}，而不是 {name}");
+                            let hello = session.hello(&mut tls).await?;
+                            ensure!(&hello.name == expected, "证书对应的设备名应为 {expected}，而不是 {}", hello.name);
                             let pet = tls.get_ref().1.alpn_protocol() == Some(PET_ALPN);
-                            session.link(tls, name, pet).await
+                            session.link(tls, hello, address, pet).await
                         }.await;
                         if let Err(error) = result { session.emit(Event::Status(format!("客户端连接结束：{error:#}"))); }
                     });
@@ -496,14 +753,15 @@ impl Session {
                 )
                 .await??;
                 socket.set_nodelay(true)?;
+                let address = socket.peer_addr()?;
                 let mut tls = timeout(
                     DEADLINE,
                     connector.connect(ServerName::try_from("eryflow.local")?, socket),
                 )
                 .await??;
-                let name = self.hello(&mut tls).await?;
+                let hello = self.hello(&mut tls).await?;
                 let pet = tls.get_ref().1.alpn_protocol() == Some(PET_ALPN);
-                self.link(tls, name, pet).await
+                self.link(tls, hello, address, pet).await
             }
             .await;
             if let Err(error) = result {
@@ -513,13 +771,32 @@ impl Session {
         }
     }
 
-    async fn hello(&self, stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Result<String> {
+    async fn hello(&self, stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Result<PeerHello> {
+        let supported = cfg!(any(windows, target_os = "macos"));
+        let local_theater = supported && self.settings.pet_theater_peer;
+        let local_movers = supported && self.settings.pet_movers;
+        let local_lounge = self.lounge_enabled();
+        let local_cinema = supported
+            && self.settings.pet_cinema
+            && (self.settings.role == Role::Server || local_lounge);
+        let lounge_stock = *self.lounge_stock.borrow();
         timeout(DEADLINE, async {
             wire::write(
                 stream,
                 &Packet::Hello {
                     version: VERSION,
                     name: self.settings.name.clone(),
+                    pet_theater: local_theater,
+                    pet_movers: local_movers,
+                    pet_lounge: if local_lounge {
+                        Some(lounge_stock)
+                    } else if (local_movers || local_cinema) && self.settings.role == Role::Server {
+                        Some(0)
+                    } else {
+                        None
+                    },
+                    pet_cinema: local_cinema,
+                    latency_probe: true,
                 },
             )
             .await?;
@@ -527,22 +804,65 @@ impl Session {
                 Packet::Hello {
                     version: VERSION,
                     name,
-                } if !name.is_empty() && name.len() <= 63 => Ok(name),
+                    pet_theater,
+                    pet_movers,
+                    pet_lounge,
+                    pet_cinema,
+                    latency_probe,
+                } if !name.is_empty() && name.len() <= 63 => Ok(PeerHello {
+                    name,
+                    latency_probe,
+                    effects: PetEffects {
+                        theater: local_theater && pet_theater,
+                        movers: local_movers && pet_movers,
+                        cinema: local_cinema && pet_cinema,
+                        peer_lounge: pet_lounge.filter(|stock| *stock <= Furniture::STOCK_MASK),
+                    },
+                }),
                 _ => anyhow::bail!("协议版本不兼容或数据无效"),
             }
         })
         .await?
     }
 
+    fn lounge_enabled(&self) -> bool {
+        cfg!(any(windows, target_os = "macos"))
+            && self.settings.role == Role::Client
+            && (self.settings.pet_movers || self.settings.pet_cinema)
+            && self.settings.pet_lounge
+    }
+
     async fn link(
         &self,
         stream: impl AsyncRead + AsyncWrite + Unpin,
-        name: String,
+        hello: PeerHello,
+        address: SocketAddr,
         pet: bool,
     ) -> Result<()> {
+        let PeerHello {
+            name,
+            effects,
+            latency_probe,
+        } = hello;
+        let host = self.settings.role == Role::Server;
+        let connected_at = Instant::now();
+        let latency =
+            (host && latency_probe).then(|| Arc::new(Mutex::new(LatencyProbe::default())));
+        let (reply_tx, mut replies) = queue::channel(1);
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (out, mut outgoing) = queue::channel(8);
+        let (effect_out, mut effect_in) = queue::channel::<(Packet, Instant)>(1);
+        let track_lounge = self.settings.role == Role::Server && (effects.movers || effects.cinema);
+        let lounge = effects
+            .peer_lounge
+            .filter(|_| track_lounge)
+            .map(|stock| Arc::new(AtomicU8::new(stock)));
+        let announce_lounge = (effects.movers || effects.cinema)
+            && effects.peer_lounge.is_some()
+            && self.lounge_enabled();
+        let mut lounge_stock = self.lounge_stock.subscribe();
+        lounge_stock.mark_changed();
         let (media, mut media_out) = queue::channel(6);
         let (screen, mut screen_out) = watch::channel(None);
         let (screen_requested, mut screen_requests) = watch::channel(false);
@@ -559,6 +879,12 @@ impl Session {
                 name.clone(),
                 Link {
                     pet,
+                    effects,
+                    address,
+                    connected_at,
+                    latency: latency.clone(),
+                    effect_out,
+                    lounge: lounge.clone(),
                     id,
                     out: out.clone(),
                     media,
@@ -572,20 +898,88 @@ impl Session {
         self.emit(Event::Connected(name.clone()));
         let (mut reader, mut writer) = tokio::io::split(stream);
         let read = async {
+            let mut last_theater: Option<Instant> = None;
+            let mut last_move: Option<Instant> = None;
+            let mut last_cinema: Option<Instant> = None;
+            let mut last_probe: Option<Instant> = None;
             loop {
                 let packet = timeout(DEADLINE, wire::read(&mut reader)).await??;
-                self.receive(&name, packet)?;
+                match packet {
+                    Packet::LatencyProbe(sequence) if !host && latency_probe => {
+                        let now = Instant::now();
+                        if last_probe.is_none_or(|last| now - last >= Duration::from_secs(1)) {
+                            last_probe = Some(now);
+                            let _ = reply_tx.try_send(sequence);
+                        }
+                    }
+                    Packet::LatencyReply(sequence) if let Some(probe) = &latency => {
+                        probe.lock().unwrap().reply(sequence, Instant::now());
+                    }
+                    Packet::LatencyProbe(_) | Packet::LatencyReply(_) => {}
+                    Packet::PetTheater(story) => {
+                        let now = Instant::now();
+                        if effects.theater
+                            && last_theater.is_none_or(|last| now - last >= Duration::from_secs(10))
+                        {
+                            last_theater = Some(now);
+                            self.emit(Event::PetTheater(story, now));
+                        }
+                    }
+                    Packet::PetMove { furniture, left } => {
+                        let now = Instant::now();
+                        if self.settings.role == Role::Client
+                            && effects.movers
+                            && last_move.is_none_or(|last| now - last >= Duration::from_secs(30))
+                        {
+                            last_move = Some(now);
+                            self.emit(Event::PetMove(furniture, left, now));
+                        }
+                    }
+                    Packet::PetLounge(stock) => {
+                        if let Some(lounge) = &lounge
+                            && stock <= Furniture::STOCK_MASK
+                        {
+                            lounge.store(stock, Ordering::Relaxed);
+                        }
+                    }
+                    Packet::PetCinema => {
+                        let now = Instant::now();
+                        if self.settings.role == Role::Client
+                            && effects.cinema
+                            && *self.lounge_stock.borrow() & Furniture::Sofa.bit() != 0
+                            && last_cinema.is_none_or(|last| now - last >= Duration::from_secs(30))
+                        {
+                            last_cinema = Some(now);
+                            self.emit(Event::PetCinema(now));
+                        }
+                    }
+                    packet => self.receive(&name, packet)?,
+                }
             }
         };
         let write = async {
             let mut keepalive = interval(Duration::from_secs(2));
+            let mut probe_tick = interval(LATENCY_INTERVAL);
+            probe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 let packet = tokio::select! {
                     biased;
                     Ok(()) = screen_requests.changed() => Packet::ScreenRequest(*screen_requests.borrow_and_update()),
+                    Ok(()) = lounge_stock.changed(), if announce_lounge => Packet::PetLounge(*lounge_stock.borrow_and_update()),
+                    Some((packet, queued)) = effect_in.recv() => {
+                        if queued.elapsed() > Duration::from_secs(1) { continue; }
+                        packet
+                    },
                     _ = keepalive.tick() => if pet && self.settings.role == Role::Server && let Some((slot,count,elapsed_ms)) = self.pet_route(&name) {
                         Packet::PetRoute { slot, count, elapsed_ms }
                     } else { Packet::Ping },
+                    _ = probe_tick.tick(), if latency.is_some() => {
+                        let Some(sequence) = latency.as_ref().and_then(|probe| probe.lock().unwrap().start(Instant::now())) else {
+                            continue;
+                        };
+                        Packet::LatencyProbe(sequence)
+                    },
+                    Some(sequence) = replies.recv(), if !host && latency_probe => Packet::LatencyReply(sequence),
                     Ok(()) = devices.changed(), if self.settings.role == Role::Server => Packet::Devices(devices.borrow_and_update().clone()),
                     Some(packet) = outgoing.recv() => packet,
                     Some(packet) = media_out.recv() => packet,

@@ -20,6 +20,7 @@ fn main() {
         };
         println!("cargo:rerun-if-changed={pet}");
         println!("cargo:rerun-if-changed=native/pet_scene.h");
+        println!("cargo:rerun-if-changed=native/pet_theater.h");
         build.file(source).file(pet).compile("eryflow_locator");
     }
     println!("cargo:rerun-if-changed=assets/icons/EryFlow.ico");

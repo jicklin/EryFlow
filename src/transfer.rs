@@ -34,10 +34,13 @@ pub struct Record {
     pub bytes: u64,
     pub outcome: Outcome,
     pub timestamp: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_path: Option<PathBuf>,
 }
 
 impl Record {
-    fn new(view: &View, outcome: Outcome) -> Self {
+    fn new(job: &Task, outcome: Outcome) -> Self {
+        let view = &job.view;
         Self {
             received: view.received,
             name: view.name.clone(),
@@ -48,6 +51,11 @@ impl Record {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs(),
+            local_path: if outcome == Outcome::Saved {
+                job.local_path.clone()
+            } else {
+                None
+            },
         }
     }
 }
@@ -83,6 +91,7 @@ enum Phase {
 struct Task {
     view: View,
     phase: Phase,
+    local_path: Option<PathBuf>,
     hash: Sha256,
     touched: Instant,
 }
@@ -129,7 +138,7 @@ impl Transfers {
                     match result {
                         Ok(Some((outcome, status))) => {
                             if let Some(job) = task.take() {
-                                let _ = completed.send(Record::new(&job.view, outcome));
+                                let _ = completed.send(Record::new(&job, outcome));
                             }
                             *shared.lock().unwrap() = View {
                                 status,
@@ -138,7 +147,7 @@ impl Transfers {
                         }
                         Err(error) => {
                             if let Some(job) = task.take() {
-                                let _ = completed.send(Record::new(&job.view, Outcome::Failed));
+                                let _ = completed.send(Record::new(&job, Outcome::Failed));
                                 let _ = send(
                                     &job.view.peer,
                                     job.view.id,
@@ -158,7 +167,7 @@ impl Transfers {
                     }
                 }
                 if let Some(job) = task.take() {
-                    let _ = completed.send(Record::new(&job.view, Outcome::Stopped));
+                    let _ = completed.send(Record::new(&job, Outcome::Stopped));
                 }
             })?;
         Ok(Self {
@@ -200,6 +209,7 @@ fn handle(
             if task.is_some() {
                 return Ok(None);
             }
+            let path = std::path::absolute(path)?;
             ensure!(fs::symlink_metadata(&path)?.is_file(), "请选择普通文件");
             let name = path
                 .file_name()
@@ -207,7 +217,7 @@ fn handle(
                 .filter(|name| crate::file_clip::valid_name(name))
                 .context("文件名无法跨平台使用")?
                 .to_owned();
-            let file = File::open(path)?;
+            let file = File::open(&path)?;
             let size = file.metadata()?.len();
             let id = std::hash::RandomState::new().hash_one((&peer, &name, size));
             let offer = FileMsg::Offer {
@@ -216,6 +226,7 @@ fn handle(
             };
             *task = Some(Task {
                 phase: Phase::Offered(file),
+                local_path: Some(path),
                 hash: Sha256::new(),
                 touched: Instant::now(),
                 view: View {
@@ -239,6 +250,7 @@ fn handle(
             ensure!(crate::file_clip::valid_name(&name), "文件名无效");
             *task = Some(Task {
                 phase: Phase::Confirm,
+                local_path: None,
                 hash: Sha256::new(),
                 touched: Instant::now(),
                 view: View {
@@ -347,10 +359,9 @@ fn handle(
             file.as_file().sync_all()?;
             file.persist_noclobber(&dest)?;
             let _ = send(&peer, id, FileMsg::Saved);
-            return Ok(Some((
-                Outcome::Saved,
-                format!("文件已保存：{}", dest.display()),
-            )));
+            let status = format!("文件已保存：{}", dest.display());
+            job.local_path = Some(dest);
+            return Ok(Some((Outcome::Saved, status)));
         }
         (Phase::AwaitSaved, FileMsg::Saved) => {
             return Ok(Some((
@@ -387,6 +398,57 @@ mod tests {
     use std::cell::RefCell;
 
     #[test]
+    fn received_history_saves_actual_local_path_and_reads_old_records() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let name = "测试 视频,1.txt";
+        let bytes = b"test";
+        let mut task = None;
+        let send = |_: &str, _: u64, _: FileMsg| Ok(());
+        let packet = |msg| Command::Packet("remote".into(), 123, msg);
+        handle(
+            &mut task,
+            packet(FileMsg::Offer {
+                name: name.into(),
+                size: bytes.len() as u64,
+            }),
+            &send,
+        )?;
+        handle(
+            &mut task,
+            Command::Accept("remote".into(), 123, directory.path().to_owned()),
+            &send,
+        )?;
+        assert!(task.as_ref().unwrap().local_path.is_none());
+        handle(
+            &mut task,
+            packet(FileMsg::Chunk {
+                offset: 0,
+                data: bytes.to_vec().into(),
+            }),
+            &send,
+        )?;
+        let (outcome, _) = handle(
+            &mut task,
+            packet(FileMsg::End(Sha256::digest(bytes).into())),
+            &send,
+        )?
+        .context("expected completed receive")?;
+        assert_eq!(outcome, Outcome::Saved);
+        let path = directory.path().join(name);
+        assert_eq!(fs::read(&path)?, bytes);
+
+        let record = Record::new(task.as_ref().unwrap(), outcome);
+        let mut saved = serde_json::to_value(record)?;
+        let loaded: Record = serde_json::from_value(saved.clone())?;
+        assert_eq!(loaded.local_path, Some(path));
+        saved.as_object_mut().unwrap().remove("local_path");
+        let legacy: Record = serde_json::from_value(saved)?;
+        assert_eq!(legacy.name, name);
+        assert!(legacy.local_path.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn bounded_window_with_legacy_chunk_acks() -> Result<()> {
         let directory = tempfile::tempdir()?;
         for size in [0, CHUNK, SEND_WINDOW as usize + CHUNK + 17] {
@@ -399,7 +461,11 @@ mod tests {
                 messages.borrow_mut().push(message);
                 Ok(())
             };
-            handle(&mut task, Command::Send("remote".into(), path), &send)?;
+            handle(
+                &mut task,
+                Command::Send("remote".into(), path.clone()),
+                &send,
+            )?;
             assert!(matches!(
                 messages.take().as_slice(),
                 [FileMsg::Offer { .. }]
@@ -422,6 +488,10 @@ mod tests {
                         handle(&mut task, packet(FileMsg::Saved), &send)?,
                         Some((Outcome::Saved, _))
                     ));
+                    let job = task.as_ref().unwrap();
+                    assert_eq!(Record::new(job, Outcome::Saved).local_path, Some(path));
+                    assert!(Record::new(job, Outcome::Stopped).local_path.is_none());
+                    assert!(Record::new(job, Outcome::Failed).local_path.is_none());
                     break;
                 }
                 for message in batch {

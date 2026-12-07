@@ -50,6 +50,16 @@ pub enum Packet {
     Hello {
         version: u16,
         name: String,
+        #[serde(default)]
+        pet_theater: bool,
+        #[serde(default)]
+        pet_movers: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pet_lounge: Option<u8>,
+        #[serde(default)]
+        pet_cinema: bool,
+        #[serde(default)]
+        latency_probe: bool,
     },
     Policy(ClipPolicy),
     Clipboard {
@@ -73,6 +83,51 @@ pub enum Packet {
         count: u8,
         elapsed_ms: u64,
     },
+    PetTheater(PetStory),
+    PetMove {
+        furniture: Furniture,
+        left: bool,
+    },
+    PetLounge(u8),
+    PetCinema,
+    LatencyProbe(u64),
+    LatencyReply(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(i32)]
+pub enum Furniture {
+    Sofa = 3,
+    Chair,
+    Lamp,
+}
+
+impl Furniture {
+    pub const ALL: [Self; 3] = [Self::Sofa, Self::Chair, Self::Lamp];
+    pub const STOCK_MASK: u8 = 0b111;
+
+    pub fn bit(self) -> u8 {
+        1 << (self as u8 - Self::Sofa as u8)
+    }
+
+    pub fn missing_from(self, stock: u8) -> Option<Self> {
+        let start = (self as usize) - (Self::Sofa as usize);
+        (0..Self::ALL.len())
+            .map(|offset| Self::ALL[(start + offset) % Self::ALL.len()])
+            .find(|item| stock & item.bit() == 0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(i32)]
+pub enum PetStory {
+    Vending,
+    Fishing,
+    DeskShift,
+}
+
+impl PetStory {
+    pub const ALL: [Self; 3] = [Self::Vending, Self::Fishing, Self::DeskShift];
 }
 
 pub const CHUNK: usize = 256 * 1024;
@@ -115,10 +170,147 @@ pub async fn read(reader: &mut (impl AsyncRead + Unpin)) -> Result<Packet> {
 }
 
 pub async fn write(writer: &mut (impl AsyncWrite + Unpin), packet: &Packet) -> Result<()> {
-    let bytes = rmp_serde::to_vec(packet)?;
+    let bytes = if matches!(packet, Packet::Hello { .. }) {
+        rmp_serde::to_vec_named(packet)?
+    } else {
+        rmp_serde::to_vec(packet)?
+    };
     ensure!(bytes.len() <= MAX_CLIP + 1024, "数据帧过大");
     writer.write_u32(bytes.len() as u32).await?;
     writer.write_all(&bytes).await?;
     writer.flush().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Serialize, Deserialize)]
+    enum Legacy {
+        Hello { version: u16, name: String },
+    }
+
+    #[tokio::test]
+    async fn theater_handshake_remains_compatible_with_older_peers() -> Result<()> {
+        let greeting = Legacy::Hello {
+            version: 3,
+            name: "mac".into(),
+        };
+        let bytes = rmp_serde::to_vec(&greeting)?;
+        assert!(matches!(
+            rmp_serde::from_slice::<Packet>(&bytes)?,
+            Packet::Hello {
+                pet_theater: false,
+                pet_movers: false,
+                pet_lounge: None,
+                pet_cinema: false,
+                latency_probe: false,
+                ..
+            }
+        ));
+
+        let mut frame = Vec::new();
+        write(
+            &mut frame,
+            &Packet::Hello {
+                version: 3,
+                name: "mac".into(),
+                pet_theater: true,
+                pet_movers: true,
+                pet_lounge: Some(Furniture::Sofa.bit()),
+                pet_cinema: true,
+                latency_probe: true,
+            },
+        )
+        .await?;
+        let Legacy::Hello { version, name } = rmp_serde::from_slice(&frame[4..])?;
+        assert_eq!((version, name.as_str()), (3, "mac"));
+        #[derive(Deserialize)]
+        enum MoversOnly {
+            Hello {
+                version: u16,
+                name: String,
+                pet_theater: bool,
+                pet_movers: bool,
+            },
+        }
+        let MoversOnly::Hello {
+            version,
+            name,
+            pet_theater,
+            pet_movers,
+        } = rmp_serde::from_slice(&frame[4..])?;
+        assert_eq!(
+            (version, name.as_str(), pet_theater, pet_movers),
+            (3, "mac", true, true)
+        );
+        assert!(matches!(
+            read(&mut frame.as_slice()).await?,
+            Packet::Hello {
+                pet_theater: true,
+                pet_movers: true,
+                pet_lounge: Some(1),
+                pet_cinema: true,
+                latency_probe: true,
+                ..
+            }
+        ));
+        for story in PetStory::ALL {
+            let bytes = rmp_serde::to_vec(&Packet::PetTheater(story))?;
+            assert!(
+                matches!(rmp_serde::from_slice::<Packet>(&bytes)?, Packet::PetTheater(decoded) if decoded == story)
+            );
+        }
+        for furniture in Furniture::ALL {
+            let bytes = rmp_serde::to_vec(&Packet::PetMove {
+                furniture,
+                left: true,
+            })?;
+            assert!(
+                matches!(rmp_serde::from_slice::<Packet>(&bytes)?, Packet::PetMove { furniture: decoded, left: true } if decoded == furniture)
+            );
+        }
+        let bytes = rmp_serde::to_vec(&Packet::PetCinema)?;
+        assert!(matches!(
+            rmp_serde::from_slice::<Packet>(&bytes)?,
+            Packet::PetCinema
+        ));
+        let mut frame = Vec::new();
+        write(&mut frame, &Packet::LatencyProbe(42)).await?;
+        write(&mut frame, &Packet::LatencyReply(42)).await?;
+        let mut reader = frame.as_slice();
+        assert!(matches!(read(&mut reader).await?, Packet::LatencyProbe(42)));
+        assert!(matches!(read(&mut reader).await?, Packet::LatencyReply(42)));
+        assert!(reader.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn theater_only_peer_does_not_opt_in_to_movers() -> Result<()> {
+        #[derive(Serialize, Deserialize)]
+        enum TheaterOnly {
+            Hello {
+                version: u16,
+                name: String,
+                pet_theater: bool,
+            },
+        }
+        let bytes = rmp_serde::to_vec_named(&TheaterOnly::Hello {
+            version: 3,
+            name: "mac".into(),
+            pet_theater: true,
+        })?;
+        assert!(matches!(
+            rmp_serde::from_slice::<Packet>(&bytes)?,
+            Packet::Hello {
+                pet_theater: true,
+                pet_movers: false,
+                pet_lounge: None,
+                pet_cinema: false,
+                ..
+            }
+        ));
+        Ok(())
+    }
 }
