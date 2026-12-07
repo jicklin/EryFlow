@@ -154,7 +154,7 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn start() -> Result<Self> {
+    pub fn start(wake: impl Fn() + Send + 'static) -> Result<Self> {
         let (jobs, requests) = mpsc::sync_channel(4);
         let (events, results) = mpsc::channel();
         let thread = thread::Builder::new()
@@ -169,6 +169,7 @@ impl Worker {
                     Err(error) => {
                         let _ =
                             events.send(Outcome::Notice(format!("无法打开系统剪贴板：{error:#}")));
+                        wake();
                         return;
                     }
                 };
@@ -205,10 +206,14 @@ impl Worker {
                     let outcome = objc2::rc::autoreleasepool(|_| process());
                     #[cfg(not(target_os = "macos"))]
                     let outcome = process();
-                    if let Some(outcome) = outcome
-                        && events.send(outcome).is_err()
-                    {
-                        break;
+                    if let Some(outcome) = outcome {
+                        let changed = !matches!(&outcome, Outcome::Polled(Ok(None)));
+                        if events.send(outcome).is_err() {
+                            break;
+                        }
+                        if changed {
+                            wake();
+                        }
                     }
                 }
             })?;

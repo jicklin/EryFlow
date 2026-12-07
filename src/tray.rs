@@ -11,6 +11,10 @@ use tray_icon::{
 
 pub struct Tray {
     icon: TrayIcon,
+    #[cfg(windows)]
+    root: isize,
+    #[cfg(target_os = "macos")]
+    hidden: Arc<AtomicBool>,
     quitting: Arc<AtomicBool>,
     theater_requested: Arc<AtomicBool>,
     pet_todo_requested: Arc<AtomicBool>,
@@ -34,12 +38,18 @@ fn window_key(directory: &std::path::Path) -> Result<Vec<u16>> {
 }
 
 #[cfg(windows)]
-fn root_handle(creation: &eframe::CreationContext<'_>) -> Result<isize> {
+pub(crate) fn root_handle(creation: &eframe::CreationContext<'_>) -> Result<isize> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let RawWindowHandle::Win32(handle) = creation.window_handle()?.as_raw() else {
         anyhow::bail!("未找到 Windows 主窗口")
     };
     Ok(handle.hwnd.get())
+}
+
+#[cfg(windows)]
+pub(crate) fn root_hidden(root: isize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+    unsafe { IsIconic(root as _) != 0 || IsWindowVisible(root as _) == 0 }
 }
 
 #[cfg(windows)]
@@ -144,6 +154,10 @@ impl Tray {
         let (width, height) = pixels.dimensions();
         let quitting = Arc::new(AtomicBool::new(false));
         let exit = quitting.clone();
+        #[cfg(target_os = "macos")]
+        let hidden = Arc::new(AtomicBool::new(false));
+        #[cfg(target_os = "macos")]
+        let hidden_from_menu = hidden.clone();
         let theater_requested = Arc::new(AtomicBool::new(false));
         let play = theater_requested.clone();
         let pet_todo_requested = Arc::new(AtomicBool::new(false));
@@ -154,13 +168,19 @@ impl Tray {
         let inbox = inbox_requested.clone();
         let menu_ctx = ctx.clone();
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| match event.id.as_ref() {
-            "show" => show(
-                &menu_ctx,
-                #[cfg(windows)]
-                window,
-            ),
+            "show" => {
+                #[cfg(target_os = "macos")]
+                hidden_from_menu.store(false, Ordering::Release);
+                show(
+                    &menu_ctx,
+                    #[cfg(windows)]
+                    window,
+                );
+            }
             "inbox" => {
                 inbox.store(true, Ordering::Release);
+                #[cfg(target_os = "macos")]
+                hidden_from_menu.store(false, Ordering::Release);
                 show(
                     &menu_ctx,
                     #[cfg(windows)]
@@ -168,7 +188,9 @@ impl Tray {
                 );
             }
             "hide" => {
-                menu_ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(false))
+                #[cfg(target_os = "macos")]
+                hidden_from_menu.store(true, Ordering::Release);
+                menu_ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(false));
             }
             "pet-theater" => {
                 play.store(true, Ordering::Release);
@@ -221,6 +243,10 @@ impl Tray {
             .build()?;
         Ok(Self {
             icon,
+            #[cfg(windows)]
+            root: window,
+            #[cfg(target_os = "macos")]
+            hidden,
             quitting,
             theater_requested,
             pet_todo_requested,
@@ -267,13 +293,24 @@ impl Tray {
         }
     }
 
-    pub fn handle_close(&self, ctx: &Context) {
+    pub fn root_hidden(&self) -> bool {
+        #[cfg(windows)]
+        return root_hidden(self.root);
+        #[cfg(target_os = "macos")]
+        return self.hidden.load(Ordering::Acquire);
+    }
+
+    pub fn handle_close(&self, ctx: &Context) -> bool {
         if ctx.input(|input| input.viewport().close_requested())
             && !self.quitting.load(Ordering::Acquire)
         {
+            #[cfg(target_os = "macos")]
+            self.hidden.store(true, Ordering::Release);
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            return true;
         }
+        false
     }
 }
 

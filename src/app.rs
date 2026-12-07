@@ -67,7 +67,7 @@ pub fn run() -> Result<()> {
             ),
         };
     let (mut history, history_error) =
-        match config::load::<History>(&directory.join("clipboard.json")) {
+        match config::load_streamed::<History>(&directory.join("clipboard.json")) {
             Ok(history) => (history, None),
             Err(error) => (
                 History::default(),
@@ -88,7 +88,11 @@ pub fn run() -> Result<()> {
             .with_min_inner_size([770.0, 560.0]),
         ..Default::default()
     };
-    eframe::run_native(
+    #[cfg(not(windows))]
+    let run_native = eframe::run_native;
+    #[cfg(windows)]
+    let run_native = crate::windows_loop::run_native;
+    run_native(
         "EryFlow",
         options,
         Box::new(move |creation| {
@@ -154,13 +158,12 @@ struct Active {
     engine: Option<Engine>,
     _capture: Option<audio::Capture>,
     _screen: Option<ScreenCapture>,
-    _playback: Option<audio::Playback>,
+    playback: Option<audio::PlaybackRecovery>,
     media: Arc<Media>,
 }
 
 struct App {
-    hover_preview: crate::clip_preview::HoverPreview,
-    list_thumbnails: crate::clip_preview::ListThumbnails,
+    clipboard_previews: crate::clip_preview::Previews,
     #[cfg(any(windows, target_os = "macos"))]
     pet: crate::pet::Pet,
     #[cfg(any(windows, target_os = "macos"))]
@@ -235,12 +238,75 @@ struct Display {
 struct QuickPanel {
     open: bool,
     focus: bool,
+    initial_size: Option<Vec2>,
+    last_size: Option<Vec2>,
     query: String,
     selected: usize,
     generation: u64,
     copying: bool,
     error: String,
     tab: ClipTab,
+}
+
+impl QuickPanel {
+    const DEFAULT_SIZE: Vec2 = vec2(495.0, 395.0);
+    const MIN_SIZE: Vec2 = vec2(330.0, 220.0);
+
+    fn toggle(&mut self) {
+        *self = Self {
+            open: !self.open,
+            focus: true,
+            initial_size: self.last_size,
+            last_size: self.last_size,
+            tab: self.tab,
+            generation: self.generation.wrapping_add(1),
+            ..Default::default()
+        };
+    }
+
+    fn remember_size(&mut self, viewport: &egui::ViewportInfo) {
+        if viewport.maximized != Some(true)
+            && viewport.minimized != Some(true)
+            && let Some(bounds) = viewport.inner_rect
+        {
+            let size = bounds.size();
+            if size.is_finite() && size.x > 0.0 && size.y > 0.0 {
+                self.last_size = Some(size.max(Self::MIN_SIZE));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod quick_panel_tests {
+    use super::*;
+
+    #[test]
+    fn reopening_uses_last_normal_window_size() {
+        let mut quick = QuickPanel::default();
+        quick.toggle();
+        assert_eq!(quick.initial_size, None);
+        let resized = vec2(720.0, 520.0);
+        let bounds = |size| Some(egui::Rect::from_min_size(pos2(0.0, 0.0), size));
+        quick.remember_size(&egui::ViewportInfo {
+            inner_rect: bounds(resized),
+            ..Default::default()
+        });
+        assert_eq!(quick.initial_size, None);
+        quick.remember_size(&egui::ViewportInfo {
+            inner_rect: bounds(vec2(1920.0, 1080.0)),
+            maximized: Some(true),
+            ..Default::default()
+        });
+        quick.remember_size(&egui::ViewportInfo {
+            inner_rect: bounds(Vec2::ZERO),
+            ..Default::default()
+        });
+        quick.toggle();
+        quick.toggle();
+        assert!(quick.open);
+        assert_eq!(quick.initial_size, Some(resized));
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -284,8 +350,7 @@ impl App {
             config::load::<Vec<crate::transfer::Record>>(&directory.join("file-transfers.json"));
         let loaded_favorites = Favorites::load(&directory);
         let mut app = Self {
-            hover_preview: Default::default(),
-            list_thumbnails: Default::default(),
+            clipboard_previews: Default::default(),
             #[cfg(any(windows, target_os = "macos"))]
             pet: crate::pet::Pet::new(&settings, &directory, ctx),
             #[cfg(any(windows, target_os = "macos"))]
@@ -366,7 +431,8 @@ impl App {
         if !crate::pet::configure_reminders(app.settings.pet_reminders, app.settings.pet_skin) {
             app.report("无法启动宠物提醒，可在设置中重新保存后重试。");
         }
-        match Worker::start() {
+        let wake = ctx.clone();
+        match Worker::start(move || wake.request_repaint_of(ViewportId::ROOT)) {
             Ok(desktop) => app.desktop = Some(desktop),
             Err(error) => app.report(format!("无法打开系统剪贴板：{error:#}")),
         }
@@ -434,22 +500,8 @@ impl App {
             lounge_stock,
         )?;
         let engine = Engine::start(&settings, &self.directory, &self.identity)?;
-        let playback = if settings.audio && settings.role == Role::Server {
-            match audio::playback(
-                media.audio.clone(),
-                &settings.audio_output,
-                settings.volume,
-                self.status_tx.clone(),
-            ) {
-                Ok(stream) => Some(stream),
-                Err(error) => {
-                    self.report(format!("无法播放远程音频：{error:#}"));
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let playback =
+            (settings.audio && settings.role == Role::Server).then(audio::PlaybackRecovery::new);
         let capture = (settings.audio && settings.role == Role::Client)
             .then(|| audio::Capture::start(network.media_sender(), self.status_tx.clone()));
         let screen = (settings.share_screen && settings.role == Role::Client).then(|| {
@@ -470,7 +522,7 @@ impl App {
             engine: Some(engine),
             _capture: capture,
             _screen: screen,
-            _playback: playback,
+            playback,
             media,
         });
         Ok(())
@@ -611,6 +663,16 @@ impl App {
     }
 
     fn tick(&mut self, ctx: &Gui) {
+        if let Some(active) = self.active.as_mut()
+            && let Some(playback) = active.playback.as_mut()
+            && let Some(message) = playback.update(
+                &active.media.audio,
+                &active.settings.audio_output,
+                active.settings.volume,
+            )
+        {
+            self.report(message);
+        }
         self.pair_inbox.retain(|request| !request.reply.is_closed());
         if let Some((name, pin, receiver)) = &self.pair_result {
             match receiver.try_recv() {
@@ -893,13 +955,7 @@ impl App {
                     recording.error.clear();
                     continue;
                 }
-                self.quick = QuickPanel {
-                    open: !self.quick.open,
-                    focus: true,
-                    tab: self.quick.tab,
-                    generation: self.quick.generation.wrapping_add(1),
-                    ..Default::default()
-                };
+                self.quick.toggle();
             }
         }
         let screen = self
@@ -1880,15 +1936,17 @@ impl App {
                         "远程音频：{}",
                         active.media.audio.reception(&peer.name)
                     ));
-                    if let Some(playback) = &active._playback {
+                    if let Some(playback) = &active.playback
+                        && let Some(device) = playback.device()
+                    {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(format!("主机输出：{}", playback.device));
+                            ui.label(format!("主机输出：{device}"));
                             if ui.small_button("试听主机输出").clicked() {
                                 playback.test(&active.media.audio);
                             }
                         });
                     } else {
-                        ui.label("主机播放未启动，详见运行日志。");
+                        ui.label("正在等待主机音频输出，详见运行日志。");
                     }
                 }
             });
@@ -2678,12 +2736,16 @@ impl App {
         let id = ViewportId::from_hash_of("eryflow-quick-clipboard");
         let builder = ViewportBuilder::default()
             .with_title("EryFlow · 快捷剪贴板")
-            .with_inner_size([495.0, 395.0])
-            .with_min_inner_size([330.0, 220.0])
+            .with_inner_size(self.quick.initial_size.unwrap_or(QuickPanel::DEFAULT_SIZE))
+            .with_min_inner_size(QuickPanel::MIN_SIZE)
+            .with_resizable(true)
             .with_taskbar(false)
             .with_window_level(WindowLevel::AlwaysOnTop)
             .with_active(true);
-        ctx.show_viewport_immediate(id, builder, |panel, _| {
+        ctx.show_viewport_immediate(id, builder, |panel, class| {
+            if class != egui::ViewportClass::Embedded {
+                panel.input(|input| self.quick.remember_size(input.viewport()));
+            }
             if panel.input(|input| {
                 input.viewport().close_requested() || input.key_pressed(egui::Key::Escape)
             }) {
@@ -2818,7 +2880,7 @@ impl App {
                         };
                         let button =
                             match self
-                                .list_thumbnails
+                                .clipboard_previews
                                 .image(ui, &entry.clip, vec2(68.0, 32.0))
                             {
                                 Some(image) => egui::Button::new((image, label)),
@@ -2829,7 +2891,7 @@ impl App {
                                 [ui.available_width(), row_height],
                                 button.selected(row == self.quick.selected).truncate(),
                             )
-                            .on_hover_ui(|ui| self.hover_preview.show(ui, &entry.clip))
+                            .on_hover_ui(|ui| self.clipboard_previews.show_hover(ui, &entry.clip))
                             .clicked()
                         {
                             pick = Some(index);
@@ -2888,19 +2950,20 @@ impl App {
             let snippet = Self::history_preview(entry);
             ui.group(|ui| {
                 let title = RichText::new(snippet).strong();
-                let mut button = match self
-                    .list_thumbnails
-                    .image(ui, &entry.clip, vec2(88.0, 46.0))
-                {
-                    Some(image) => egui::Button::new((image, title)),
-                    None => egui::Button::new(title),
-                };
+                let mut button =
+                    match self
+                        .clipboard_previews
+                        .image(ui, &entry.clip, vec2(88.0, 46.0))
+                    {
+                        Some(image) => egui::Button::new((image, title)),
+                        None => egui::Button::new(title),
+                    };
                 if entry.clip.kind == ClipKind::Image {
                     button = button.min_size(vec2(0.0, 56.0));
                 }
                 let row_response = ui
                     .add(button.selected(row == self.selected).wrap())
-                    .on_hover_ui(|ui| self.hover_preview.show(ui, &entry.clip));
+                    .on_hover_ui(|ui| self.clipboard_previews.show_hover(ui, &entry.clip));
                 if row_response.clicked() {
                     self.selected = row;
                 }
@@ -3027,15 +3090,20 @@ impl Drop for App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &Gui, frame: &mut eframe::Frame) {
+        let root_visible = !ctx.input(|input| input.viewport().minimized == Some(true));
+        #[cfg(any(windows, target_os = "macos"))]
+        let mut root_visible = root_visible;
         #[cfg(windows)]
-        if let Some(path) = crate::shell_send::take_file() {
-            self.open_file_send(path);
+        let forwarded_file = crate::shell_send::take_file();
+        #[cfg(windows)]
+        if let Some(path) = forwarded_file.as_ref() {
+            self.open_file_send(path.clone());
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         }
         #[cfg(any(windows, target_os = "macos"))]
         if let Some(tray) = &self.tray {
-            tray.handle_close(ctx);
+            root_visible &= !tray.handle_close(ctx) && !tray.root_hidden();
             if tray.take_inbox_request() {
                 self.page = Page::Inbox;
             }
@@ -3048,6 +3116,10 @@ impl eframe::App for App {
             if tray.take_theater_request() {
                 self.play_pet_theater();
             }
+        }
+        #[cfg(windows)]
+        if forwarded_file.is_some() {
+            root_visible = true;
         }
         #[cfg(any(windows, target_os = "macos"))]
         if let Err(error) = self
@@ -3073,7 +3145,6 @@ impl eframe::App for App {
         }
         #[cfg(any(windows, target_os = "macos"))]
         self.update_pet_overlay();
-        let compact = ctx.screen_rect().width() < 940.0;
         let file = self
             .active
             .as_ref()
@@ -3084,6 +3155,66 @@ impl eframe::App for App {
         if let Some(tray) = &mut self.tray {
             tray.update_inbox_count(inbox_count);
         }
+        self.clipboard_previews.begin_pass();
+        self.clipboard_previews.collect(ctx);
+        if root_visible {
+            self.draw_root(ctx, frame, file.as_ref(), inbox_count);
+            self.shortcut_dialog(ctx);
+        }
+        self.fullscreen(ctx);
+        self.quick_panel(ctx);
+        self.clipboard_previews.end_pass(
+            (root_visible && self.page == Page::Clipboard && self.clip_tab == ClipTab::History)
+                || (self.quick.open && self.quick.tab == ClipTab::History),
+        );
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            if self.pet.take_todo_request() {
+                self.pet_todo.open();
+            }
+            self.pet_news.tick(ctx);
+            let unread = self.pet_news.unread();
+            crate::pet::set_news_badge(unread > 0);
+            if let Some(tray) = &mut self.tray {
+                tray.update_pet_news_count(unread);
+            }
+            if self.pet_todo.show(ctx, self.settings.pet_skin, unread) {
+                self.pet_news.open();
+            }
+            self.pet_news.show(ctx);
+        }
+        ctx.request_repaint_after(if self.mirror_target.is_some() {
+            Duration::from_millis(30)
+        } else if !root_visible {
+            self.background_refresh_delay()
+        } else if self.active.is_some() {
+            Duration::from_millis(80)
+        } else {
+            Duration::from_millis(200)
+        });
+    }
+}
+
+impl App {
+    fn background_refresh_delay(&self) -> Duration {
+        let interval = Duration::from_millis(350);
+        if self.desktop.is_none() || self.pending_poll.is_some() {
+            return interval;
+        }
+        interval
+            .saturating_sub(self.last_clip.elapsed())
+            .max(Duration::from_millis(20))
+    }
+
+    fn draw_root(
+        &mut self,
+        ctx: &Gui,
+        frame: &mut eframe::Frame,
+        file: Option<&crate::transfer::View>,
+        inbox_count: usize,
+    ) {
+        let compact = ctx.screen_rect().width() < 940.0;
+        let pending_file = file.is_some_and(|view| view.pending);
         let inbox = inbox_label(inbox_count);
         let pages = [
             (Page::Devices, "设备与布局"),
@@ -3206,7 +3337,7 @@ impl eframe::App for App {
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.page {
                         Page::Devices => self.devices(ui, file_drag_position(ctx, frame)),
-                        Page::Inbox => self.inbox_page(ui, file.as_ref()),
+                        Page::Inbox => self.inbox_page(ui, file),
                         Page::Files => self.files_page(ui),
                         Page::Settings => self.settings_page(ui),
                         Page::Clipboard => self.clipboard_page(ui),
@@ -3221,32 +3352,6 @@ impl eframe::App for App {
                         }
                     });
             });
-        self.fullscreen(ctx);
-        self.quick_panel(ctx);
-        #[cfg(any(windows, target_os = "macos"))]
-        {
-            if self.pet.take_todo_request() {
-                self.pet_todo.open();
-            }
-            self.pet_news.tick(ctx);
-            let unread = self.pet_news.unread();
-            crate::pet::set_news_badge(unread > 0);
-            if let Some(tray) = &mut self.tray {
-                tray.update_pet_news_count(unread);
-            }
-            if self.pet_todo.show(ctx, self.settings.pet_skin, unread) {
-                self.pet_news.open();
-            }
-            self.pet_news.show(ctx);
-        }
-        self.shortcut_dialog(ctx);
-        ctx.request_repaint_after(if self.mirror_target.is_some() {
-            Duration::from_millis(30)
-        } else if self.active.is_some() {
-            Duration::from_millis(80)
-        } else {
-            Duration::from_millis(200)
-        });
     }
 }
 

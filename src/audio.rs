@@ -178,23 +178,121 @@ pub fn outputs() -> Result<Vec<String>> {
         .collect())
 }
 
-pub struct Playback {
+struct Playback {
     _stream: cpal::Stream,
-    pub device: String,
+    device: String,
     rate: u32,
+    interrupted: mpsc::Receiver<cpal::StreamError>,
+    callbacks: Arc<AtomicU32>,
 }
 impl Playback {
-    pub fn test(&self, mixer: &Mixer) {
+    fn test(&self, mixer: &Mixer) {
         mixer.test_frames.store(self.rate / 2, Ordering::Relaxed);
+    }
+
+    fn interruption(&self) -> Option<cpal::StreamError> {
+        self.interrupted.try_recv().ok()
+    }
+
+    fn default_device_changed(&self) -> bool {
+        cpal::default_host()
+            .default_output_device()
+            .and_then(|device| device.name().ok())
+            .is_some_and(|name| name != self.device)
     }
 }
 
-pub fn playback(
-    mixer: Arc<Mixer>,
-    selected: &str,
-    volume: f32,
-    status: mpsc::Sender<String>,
-) -> Result<Playback> {
+pub struct PlaybackRecovery {
+    stream: Option<Playback>,
+    check_at: Instant,
+    retrying: bool,
+    progress: PlaybackProgress,
+}
+
+impl PlaybackRecovery {
+    pub fn new() -> Self {
+        Self {
+            stream: None,
+            check_at: Instant::now(),
+            retrying: false,
+            progress: PlaybackProgress::default(),
+        }
+    }
+
+    pub fn device(&self) -> Option<&str> {
+        self.stream.as_ref().map(|stream| stream.device.as_str())
+    }
+
+    pub fn test(&self, mixer: &Mixer) {
+        if let Some(stream) = &self.stream {
+            stream.test(mixer);
+        }
+    }
+
+    pub fn update(&mut self, mixer: &Arc<Mixer>, selected: &str, volume: f32) -> Option<String> {
+        let now = Instant::now();
+        if now < self.check_at {
+            return None;
+        }
+        self.check_at = now + Duration::from_secs(2);
+        if let Some(stream) = &self.stream {
+            let failure = stream
+                .interruption()
+                .map(|error| error.to_string())
+                .or_else(|| {
+                    self.progress
+                        .stalled(stream.callbacks.load(Ordering::Relaxed))
+                        .then(|| "音频设备不再请求播放数据".into())
+                });
+            if let Some(error) = failure {
+                self.stream = None;
+                self.retrying = true;
+                self.check_at = now;
+                return Some(format!("主机音频播放中断，正在自动恢复：{error}"));
+            }
+            if !selected.is_empty() || !stream.default_device_changed() {
+                return None;
+            }
+            self.stream = None;
+        }
+        match playback(mixer.clone(), selected, volume) {
+            Ok(stream) => {
+                let recovered = self
+                    .retrying
+                    .then(|| format!("主机音频播放已恢复：{}", stream.device));
+                self.stream = Some(stream);
+                self.progress = PlaybackProgress::default();
+                self.retrying = false;
+                recovered
+            }
+            Err(error) if !self.retrying => {
+                self.retrying = true;
+                Some(format!("主机音频输出暂不可用，正在自动恢复：{error:#}"))
+            }
+            Err(_) => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PlaybackProgress {
+    previous: u32,
+    missed: u8,
+}
+
+impl PlaybackProgress {
+    fn stalled(&mut self, callbacks: u32) -> bool {
+        if callbacks == self.previous {
+            self.missed = self.missed.saturating_add(1);
+        } else {
+            self.previous = callbacks;
+            self.missed = 0;
+        }
+        self.missed >= 2
+    }
+}
+
+fn playback(mixer: Arc<Mixer>, selected: &str, volume: f32) -> Result<Playback> {
     let host = cpal::default_host();
     let device = if selected.is_empty() {
         host.default_output_device()
@@ -211,15 +309,19 @@ pub fn playback(
     let rate = config.sample_rate.0;
     ensure!(channels > 0 && rate > 0, "输出声卡格式无效");
     let mut phase = 0;
+    let (interrupted_tx, interrupted) = mpsc::sync_channel(1);
+    let callbacks = Arc::new(AtomicU32::new(0));
+    let progress = callbacks.clone();
     macro_rules! stream {
         ($type:ty) => {
             device.build_output_stream(
                 &config,
                 move |buffer: &mut [$type], _| {
-                    mixer.fill(buffer, channels, rate, &mut phase, volume)
+                    mixer.fill(buffer, channels, rate, &mut phase, volume);
+                    progress.fetch_add(1, Ordering::Relaxed);
                 },
                 move |error| {
-                    let _ = status.send(format!("音频播放中断：{error}"));
+                    let _ = interrupted_tx.try_send(error);
                 },
                 None,
             )?
@@ -238,6 +340,8 @@ pub fn playback(
         _stream: stream,
         device: device_name,
         rate,
+        interrupted,
+        callbacks,
     })
 }
 
@@ -251,15 +355,51 @@ impl Capture {
         let worker = std::thread::spawn({
             let stop = stop.clone();
             move || {
-                if let Err(error) = capture(sender, &stop) {
-                    let _ = status.send(format!("无法采集系统音频：{error:#}"));
-                }
+                supervise_capture(
+                    &stop,
+                    || capture(sender.clone(), &stop),
+                    wait_capture_retry,
+                    |message| {
+                        let _ = status.send(message);
+                    },
+                );
             }
         });
         Self {
             stop,
             worker: Some(worker),
         }
+    }
+}
+
+fn supervise_capture(
+    stop: &AtomicBool,
+    mut capture_once: impl FnMut() -> Result<()>,
+    mut wait_retry: impl FnMut(&AtomicBool),
+    mut report: impl FnMut(String),
+) {
+    let mut next_report = Instant::now();
+    while !stop.load(Ordering::Acquire) {
+        match capture_once() {
+            Ok(()) => break,
+            Err(error) if !stop.load(Ordering::Acquire) => {
+                if Instant::now() >= next_report {
+                    report(format!("系统音频采集暂不可用，正在自动恢复：{error:#}"));
+                    next_report = Instant::now() + Duration::from_secs(30);
+                }
+                wait_retry(stop);
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn wait_capture_retry(stop: &AtomicBool) {
+    for _ in 0..20 {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 impl Drop for Capture {
@@ -298,7 +438,27 @@ impl Encoder {
 
 #[cfg(windows)]
 fn capture(sender: MediaSender, stop: &AtomicBool) -> Result<()> {
-    use wasapi::{Direction, SampleType, ShareMode, WaveFormat};
+    use wasapi::{SampleType, WaveFormat};
+    use windows::Win32::{
+        Media::Audio::{
+            AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
+            AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, Endpoints::IAudioMeterInformation,
+            IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+            eConsole, eRender,
+        },
+        System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree},
+    };
+
+    fn endpoint_id(device: &IMMDevice) -> Result<Vec<u16>> {
+        unsafe {
+            let id = device.GetId()?;
+            let value = id.as_wide().to_vec();
+            CoTaskMemFree(Some(id.0.cast()));
+            Ok(value)
+        }
+    }
+
     wasapi::initialize_mta().ok()?;
     struct Apartment;
     impl Drop for Apartment {
@@ -307,38 +467,93 @@ fn capture(sender: MediaSender, stop: &AtomicBool) -> Result<()> {
         }
     }
     let _apartment = Apartment;
-    let device = wasapi::get_default_device(&Direction::Render)?;
-    let mut client = device.get_iaudioclient()?;
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
     let format = WaveFormat::new(32, 32, &SampleType::Float, AUDIO_RATE as usize, 2, None);
-    let (_, minimum) = client.get_periods()?;
-    client.initialize_client(
-        &format,
-        minimum,
-        &Direction::Capture,
-        &ShareMode::Shared,
-        true,
-    )?;
-    let _event = client.set_get_eventhandle()?;
-    let capture = client.get_audiocaptureclient()?;
-    let mut buffer = VecDeque::new();
-    let mut encoder = Encoder::new(sender);
-    client.start_stream()?;
     while !stop.load(Ordering::Acquire) {
-        if capture.get_next_nbr_frames()?.unwrap_or_default() != 0 {
-            capture.read_from_device_to_deque(&mut buffer)?;
-            while buffer.len() >= 8 {
-                let mut data = [0; 8];
-                for value in &mut data {
-                    *value = buffer.pop_front().unwrap();
-                }
-                encoder.sample(float(&data[..4]), float(&data[4..]));
-            }
-        } else {
-            std::thread::sleep(Duration::from_millis(4));
+        let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole)? };
+        let id = endpoint_id(&device)?;
+        let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None)? };
+        let meter: Option<IAudioMeterInformation> =
+            unsafe { device.Activate(CLSCTX_ALL, None).ok() };
+        unsafe {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                0,
+                0,
+                format.as_waveformatex_ref(),
+                None,
+            )?;
         }
+        let capture: IAudioCaptureClient = unsafe { client.GetService()? };
+        let mut encoder = Encoder::new(sender.clone());
+        let mut check_at = Instant::now();
+        let mut health = CaptureHealth::default();
+        let mut captured_signal = false;
+        unsafe { client.Start()? };
+        while !stop.load(Ordering::Acquire) {
+            if Instant::now() >= check_at {
+                check_at = Instant::now() + Duration::from_millis(500);
+                let current = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole)? };
+                let audible = meter
+                    .as_ref()
+                    .and_then(|meter| unsafe { meter.GetPeakValue().ok() })
+                    .is_some_and(|peak| peak > 0.001);
+                if endpoint_id(&current)? != id || health.stalled(audible, captured_signal) {
+                    break;
+                }
+                captured_signal = false;
+            }
+            if unsafe { capture.GetNextPacketSize()? } == 0 {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            let mut data = std::ptr::null_mut();
+            let mut frames = 0;
+            let mut flags = 0;
+            unsafe { capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)? };
+            if frames == 0 {
+                continue;
+            }
+            if data.is_null() || flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
+                for _ in 0..frames {
+                    encoder.sample(0.0, 0.0);
+                }
+            } else {
+                let buffer = unsafe { std::slice::from_raw_parts(data, frames as usize * 8) };
+                for frame in buffer.as_chunks::<8>().0 {
+                    let left = float(&frame[..4]);
+                    let right = float(&frame[4..]);
+                    captured_signal |= left.abs().max(right.abs()) > 0.001;
+                    encoder.sample(left, right);
+                }
+            }
+            unsafe { capture.ReleaseBuffer(frames)? };
+        }
+        let _ = unsafe { client.Stop() };
     }
-    client.stop_stream()?;
     Ok(())
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct CaptureHealth {
+    missing_signal_checks: u8,
+}
+
+#[cfg(windows)]
+impl CaptureHealth {
+    fn stalled(&mut self, output_audible: bool, capture_audible: bool) -> bool {
+        if output_audible && !capture_audible {
+            self.missing_signal_checks = self.missing_signal_checks.saturating_add(1);
+        } else {
+            self.missing_signal_checks = 0;
+        }
+        self.missing_signal_checks >= 4
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -361,7 +576,11 @@ fn capture(sender: MediaSender, stop: &AtomicBool) -> Result<()> {
         .with_excludes_current_process_audio(true)
         .with_sample_rate(AUDIO_RATE as i32)
         .with_channel_count(2);
-    let mut stream = SCStream::new(&filter, &config);
+    let (interrupted_tx, interrupted) = mpsc::sync_channel(1);
+    let handler = ErrorHandler::new(move |error| {
+        let _ = interrupted_tx.try_send(error.to_string());
+    });
+    let mut stream = SCStream::new_with_delegate(&filter, &config, handler);
     let encoder = Mutex::new(Encoder::new(sender));
     ensure!(
         stream
@@ -384,6 +603,11 @@ fn capture(sender: MediaSender, stop: &AtomicBool) -> Result<()> {
                         {
                             encoder.sample(float(left), float(right));
                         }
+                    } else if left.number_channels == 1 {
+                        for sample in left.data().as_chunks::<4>().0 {
+                            let value = float(sample);
+                            encoder.sample(value, value);
+                        }
                     } else {
                         for frame in left.data().as_chunks::<8>().0 {
                             encoder.sample(float(&frame[..4]), float(&frame[4..]));
@@ -397,7 +621,9 @@ fn capture(sender: MediaSender, stop: &AtomicBool) -> Result<()> {
     );
     stream.start_capture()?;
     while !stop.load(Ordering::Acquire) {
-        std::thread::sleep(Duration::from_millis(50));
+        if let Ok(error) = interrupted.recv_timeout(Duration::from_millis(100)) {
+            anyhow::bail!(error);
+        }
     }
     stream.stop_capture()?;
     Ok(())
@@ -410,4 +636,76 @@ fn capture(_: MediaSender, _: &AtomicBool) -> Result<()> {
 
 fn float(bytes: &[u8]) -> f32 {
     f32::from_le_bytes(bytes.try_into().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retries_capture_errors_without_restarting_the_connection() {
+        let stop = AtomicBool::new(false);
+        let mut attempts = 0;
+        let mut waits = 0;
+        let mut reports = Vec::new();
+        supervise_capture(
+            &stop,
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    anyhow::bail!("device unavailable");
+                }
+                Ok(())
+            },
+            |_| waits += 1,
+            |message| reports.push(message),
+        );
+        assert_eq!((attempts, waits, reports.len()), (3, 2, 1));
+    }
+
+    #[test]
+    fn playback_detects_a_frozen_callback_and_tolerates_a_single_delay() {
+        let mut progress = PlaybackProgress::default();
+        assert!(!progress.stalled(1));
+        assert!(!progress.stalled(1));
+        assert!(!progress.stalled(2));
+        assert!(!progress.stalled(2));
+        assert!(progress.stalled(2));
+    }
+
+    #[test]
+    fn playback_can_start_after_silence_and_resume_after_underrun() {
+        let mixer = Mixer::default();
+        let mut output = [0.0; 2 * 480];
+        let mut phase = 0;
+        let audio = [0x00, 0x20, 0x00, 0x20].repeat(480);
+        for _ in 0..2 {
+            mixer.fill(&mut output, 2, AUDIO_RATE, &mut phase, 1.0);
+            assert!(output.iter().all(|&sample| sample == 0.0));
+            for _ in 0..3 {
+                mixer.push("client", &audio);
+            }
+            for _ in 0..3 {
+                mixer.fill(&mut output, 2, AUDIO_RATE, &mut phase, 1.0);
+                assert!(output.iter().all(|&sample| sample == 0.25));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_restarts_stalled_capture_only_when_the_endpoint_has_sound() {
+        let mut health = CaptureHealth::default();
+        for _ in 0..10 {
+            assert!(!health.stalled(false, false));
+        }
+        for _ in 0..3 {
+            assert!(!health.stalled(true, false));
+        }
+        assert!(!health.stalled(true, true));
+        for _ in 0..3 {
+            assert!(!health.stalled(true, false));
+        }
+        assert!(health.stalled(true, false));
+    }
 }

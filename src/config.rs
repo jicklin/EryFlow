@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs,
-    io::{BufWriter, Write},
+    io::{BufReader, BufWriter, Write},
     path::{Path, PathBuf},
 };
 
@@ -466,6 +466,15 @@ pub fn load<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> 
     }
 }
 
+pub fn load_streamed<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    match fs::File::open(path) {
+        Ok(file) => serde_json::from_reader(BufReader::with_capacity(64 * 1024, file))
+            .with_context(|| format!("无法读取 {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     atomic_write_with(path, |file| file.write_all(data).map_err(Into::into))
 }
@@ -492,6 +501,40 @@ pub fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 mod save_tests {
     use super::*;
     use serde::ser::SerializeSeq;
+
+    #[test]
+    fn streaming_load_keeps_existing_history_and_rejects_invalid_json() -> Result<()> {
+        use crate::{
+            clipboard::History,
+            wire::{Clip, ClipKind},
+        };
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("clipboard.json");
+        assert!(load_streamed::<History>(&path)?.entries.is_empty());
+        let mut history = History::default();
+        history.record(
+            "本机".into(),
+            Clip {
+                kind: ClipKind::Image,
+                data: (0..=255).cycle().take(128 * 1024).collect(),
+            }
+            .into(),
+            10,
+            None,
+        );
+        history.entries[0].pinned = true;
+        let bytes = serde_json::to_vec(&history)?;
+        fs::write(&path, &bytes)?;
+        assert_eq!(
+            serde_json::to_vec(&load_streamed::<History>(&path)?)?,
+            bytes
+        );
+        fs::write(&path, &bytes[..bytes.len() - 1])?;
+        assert!(load_streamed::<History>(&path).is_err());
+        assert_eq!(fs::metadata(&path)?.len() as usize, bytes.len() - 1);
+        Ok(())
+    }
 
     #[test]
     fn streaming_save_matches_previous_json_format() -> Result<()> {

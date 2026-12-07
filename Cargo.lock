@@ -924,7 +924,9 @@ dependencies = [
  "tokio-rustls",
  "tray-icon",
  "wasapi",
+ "windows 0.59.0",
  "windows-sys 0.61.2",
+ "winit",
  "winresource",
  "xcap",
 ]

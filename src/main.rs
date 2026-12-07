@@ -30,6 +30,8 @@ mod transfer;
 #[cfg(any(windows, target_os = "macos"))]
 mod tray;
 mod wire;
+#[cfg(windows)]
+mod windows_loop;
 
 fn main() -> anyhow::Result<()> {
     let result = app::run();
