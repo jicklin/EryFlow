@@ -1,3 +1,4 @@
+use crate::audio::Sharing;
 use anyhow::Result;
 use eframe::egui::{Context, ViewportCommand, ViewportId};
 use std::sync::{
@@ -24,6 +25,9 @@ pub struct Tray {
     inbox_requested: Arc<AtomicBool>,
     inbox_item: MenuItem,
     inbox_count: usize,
+    audio_requested: Arc<AtomicBool>,
+    audio_item: MenuItem,
+    audio_sharing: Sharing,
 }
 
 #[cfg(windows)]
@@ -139,6 +143,9 @@ impl Tray {
         menu.append(&MenuItem::with_id("show", "显示主窗口", true, None))?;
         let inbox_item = MenuItem::with_id("inbox", "设备收件箱", true, None);
         menu.append(&inbox_item)?;
+        let audio_sharing = Sharing::Unavailable;
+        let audio_item = MenuItem::with_id("audio-sharing", audio_sharing.action(), false, None);
+        menu.append(&audio_item)?;
         menu.append(&MenuItem::with_id("pet-todo", "宠物待办", true, None))?;
         let pet_news_item = MenuItem::with_id("pet-news", "宠物小报", true, None);
         menu.append(&pet_news_item)?;
@@ -166,6 +173,8 @@ impl Tray {
         let news = pet_news_requested.clone();
         let inbox_requested = Arc::new(AtomicBool::new(false));
         let inbox = inbox_requested.clone();
+        let audio_requested = Arc::new(AtomicBool::new(false));
+        let audio = audio_requested.clone();
         let menu_ctx = ctx.clone();
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| match event.id.as_ref() {
             "show" => {
@@ -191,6 +200,10 @@ impl Tray {
                 #[cfg(target_os = "macos")]
                 hidden_from_menu.store(true, Ordering::Release);
                 menu_ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(false));
+            }
+            "audio-sharing" => {
+                audio.store(true, Ordering::Release);
+                menu_ctx.request_repaint_of(ViewportId::ROOT);
             }
             "pet-theater" => {
                 play.store(true, Ordering::Release);
@@ -256,7 +269,22 @@ impl Tray {
             inbox_requested,
             inbox_item,
             inbox_count: 0,
+            audio_requested,
+            audio_item,
+            audio_sharing,
         })
+    }
+
+    pub fn take_audio_request(&self) -> bool {
+        self.audio_requested.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn update_audio_sharing(&mut self, sharing: Sharing) {
+        if sharing != self.audio_sharing {
+            self.audio_sharing = sharing;
+            self.audio_item.set_text(sharing.action());
+            self.audio_item.set_enabled(sharing.can_toggle());
+        }
     }
 
     pub fn take_theater_request(&self) -> bool {

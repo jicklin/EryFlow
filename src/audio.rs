@@ -1,6 +1,6 @@
 use crate::{
-    network::MediaSender,
-    wire::{AUDIO_BYTES, AUDIO_RATE, Packet},
+    network::AudioSender,
+    wire::{AUDIO_BYTES, AUDIO_RATE},
 };
 use anyhow::{Context, Result, ensure};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -345,58 +345,112 @@ fn playback(mixer: Arc<Mixer>, selected: &str, volume: f32) -> Result<Playback> 
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sharing {
+    Unavailable,
+    Off,
+    On,
+    Stopping,
+}
+impl Sharing {
+    pub fn action(self) -> &'static str {
+        match self {
+            Self::On => "关闭系统音频共享",
+            Self::Stopping => "正在关闭系统音频共享…",
+            _ => "开启系统音频共享",
+        }
+    }
+
+    pub fn can_toggle(self) -> bool {
+        matches!(self, Self::Off | Self::On)
+    }
+}
+
+struct CaptureSignal {
+    stop: AtomicBool,
+    sender: AudioSender,
+}
+impl CaptureSignal {
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire) || self.sender.is_closed()
+    }
+}
+
 pub struct Capture {
-    stop: Arc<AtomicBool>,
+    signal: Arc<CaptureSignal>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 impl Capture {
-    pub fn start(sender: MediaSender, status: mpsc::Sender<String>) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker = std::thread::spawn({
-            let stop = stop.clone();
-            move || {
-                supervise_capture(
-                    &stop,
-                    || capture(sender.clone(), &stop),
-                    wait_capture_retry,
-                    |message| {
-                        let _ = status.send(message);
-                    },
-                );
-            }
+    pub fn start(sender: AudioSender, status: mpsc::Sender<String>) -> Result<Self> {
+        let signal = Arc::new(CaptureSignal {
+            stop: AtomicBool::new(false),
+            sender,
         });
-        Self {
-            stop,
+        let worker = std::thread::Builder::new()
+            .name("audio-capture".into())
+            .spawn({
+                let signal = signal.clone();
+                move || {
+                    supervise_capture(
+                        || signal.stopped(),
+                        || capture(&signal),
+                        || wait_capture_retry(|| signal.stopped()),
+                        |message| {
+                            let _ = status.send(message);
+                        },
+                    );
+                }
+            })?;
+        Ok(Self {
+            signal,
             worker: Some(worker),
+        })
+    }
+
+    pub fn stop(&self) {
+        self.signal.stop.store(true, Ordering::Release);
+    }
+
+    pub fn sharing(&self) -> Sharing {
+        if self.signal.stopped() {
+            Sharing::Stopping
+        } else {
+            Sharing::On
         }
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_none_or(|worker| worker.is_finished())
     }
 }
 
 fn supervise_capture(
-    stop: &AtomicBool,
+    stopped: impl Fn() -> bool,
     mut capture_once: impl FnMut() -> Result<()>,
-    mut wait_retry: impl FnMut(&AtomicBool),
+    mut wait_retry: impl FnMut(),
     mut report: impl FnMut(String),
 ) {
     let mut next_report = Instant::now();
-    while !stop.load(Ordering::Acquire) {
+    while !stopped() {
         match capture_once() {
             Ok(()) => break,
-            Err(error) if !stop.load(Ordering::Acquire) => {
+            Err(error) if !stopped() => {
                 if Instant::now() >= next_report {
                     report(format!("系统音频采集暂不可用，正在自动恢复：{error:#}"));
                     next_report = Instant::now() + Duration::from_secs(30);
                 }
-                wait_retry(stop);
+                wait_retry();
             }
             Err(_) => break,
         }
     }
 }
 
-fn wait_capture_retry(stop: &AtomicBool) {
+fn wait_capture_retry(stopped: impl Fn() -> bool) {
     for _ in 0..20 {
-        if stop.load(Ordering::Acquire) {
+        if stopped() {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -404,7 +458,7 @@ fn wait_capture_retry(stop: &AtomicBool) {
 }
 impl Drop for Capture {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.stop();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -412,13 +466,13 @@ impl Drop for Capture {
 }
 
 struct Encoder {
-    sender: MediaSender,
+    signal: Arc<CaptureSignal>,
     bytes: Vec<u8>,
 }
 impl Encoder {
-    fn new(sender: MediaSender) -> Self {
+    fn new(signal: Arc<CaptureSignal>) -> Self {
         Self {
-            sender,
+            signal,
             bytes: Vec::with_capacity(AUDIO_BYTES),
         }
     }
@@ -428,16 +482,20 @@ impl Encoder {
             self.bytes.extend_from_slice(&value.to_le_bytes());
         }
         if self.bytes.len() == AUDIO_BYTES {
-            self.sender.send(Packet::Audio(std::mem::replace(
-                &mut self.bytes,
-                Vec::with_capacity(AUDIO_BYTES),
-            )));
+            if self.signal.stopped() {
+                self.bytes.clear();
+            } else {
+                self.signal.sender.send(std::mem::replace(
+                    &mut self.bytes,
+                    Vec::with_capacity(AUDIO_BYTES),
+                ));
+            }
         }
     }
 }
 
 #[cfg(windows)]
-fn capture(sender: MediaSender, stop: &AtomicBool) -> Result<()> {
+fn capture(signal: &Arc<CaptureSignal>) -> Result<()> {
     use wasapi::{SampleType, WaveFormat};
     use windows::Win32::{
         Media::Audio::{
@@ -470,7 +528,7 @@ fn capture(sender: MediaSender, stop: &AtomicBool) -> Result<()> {
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
     let format = WaveFormat::new(32, 32, &SampleType::Float, AUDIO_RATE as usize, 2, None);
-    while !stop.load(Ordering::Acquire) {
+    while !signal.stopped() {
         let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole)? };
         let id = endpoint_id(&device)?;
         let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None)? };
@@ -489,12 +547,15 @@ fn capture(sender: MediaSender, stop: &AtomicBool) -> Result<()> {
             )?;
         }
         let capture: IAudioCaptureClient = unsafe { client.GetService()? };
-        let mut encoder = Encoder::new(sender.clone());
+        let mut encoder = Encoder::new(signal.clone());
         let mut check_at = Instant::now();
         let mut health = CaptureHealth::default();
         let mut captured_signal = false;
+        if signal.stopped() {
+            break;
+        }
         unsafe { client.Start()? };
-        while !stop.load(Ordering::Acquire) {
+        while !signal.stopped() {
             if Instant::now() >= check_at {
                 check_at = Instant::now() + Duration::from_millis(500);
                 let current = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole)? };
@@ -557,7 +618,7 @@ impl CaptureHealth {
 }
 
 #[cfg(target_os = "macos")]
-fn capture(sender: MediaSender, stop: &AtomicBool) -> Result<()> {
+fn capture(signal: &Arc<CaptureSignal>) -> Result<()> {
     use screencapturekit::prelude::*;
     let content = SCShareableContent::get()?;
     let display = content
@@ -581,7 +642,7 @@ fn capture(sender: MediaSender, stop: &AtomicBool) -> Result<()> {
         let _ = interrupted_tx.try_send(error.to_string());
     });
     let mut stream = SCStream::new_with_delegate(&filter, &config, handler);
-    let encoder = Mutex::new(Encoder::new(sender));
+    let encoder = Mutex::new(Encoder::new(signal.clone()));
     ensure!(
         stream
             .add_output_handler(
@@ -619,9 +680,13 @@ fn capture(sender: MediaSender, stop: &AtomicBool) -> Result<()> {
             .is_some(),
         "无法注册系统音频输出"
     );
+    if signal.stopped() {
+        return Ok(());
+    }
     stream.start_capture()?;
-    while !stop.load(Ordering::Acquire) {
+    while !signal.stopped() {
         if let Ok(error) = interrupted.recv_timeout(Duration::from_millis(100)) {
+            let _ = stream.stop_capture();
             anyhow::bail!(error);
         }
     }
@@ -630,7 +695,7 @@ fn capture(sender: MediaSender, stop: &AtomicBool) -> Result<()> {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn capture(_: MediaSender, _: &AtomicBool) -> Result<()> {
+fn capture(_: &Arc<CaptureSignal>) -> Result<()> {
     anyhow::bail!("系统音频采集仅支持 Windows 和 macOS")
 }
 
@@ -649,7 +714,7 @@ mod tests {
         let mut waits = 0;
         let mut reports = Vec::new();
         supervise_capture(
-            &stop,
+            || stop.load(Ordering::Acquire),
             || {
                 attempts += 1;
                 if attempts < 3 {
@@ -657,10 +722,26 @@ mod tests {
                 }
                 Ok(())
             },
-            |_| waits += 1,
+            || waits += 1,
             |message| reports.push(message),
         );
         assert_eq!((attempts, waits, reports.len()), (3, 2, 1));
+    }
+
+    #[test]
+    fn does_not_restart_capture_after_stopping_during_retry() {
+        let stop = AtomicBool::new(false);
+        let mut attempts = 0;
+        supervise_capture(
+            || stop.load(Ordering::Acquire),
+            || {
+                attempts += 1;
+                anyhow::bail!("device unavailable");
+            },
+            || stop.store(true, Ordering::Release),
+            |_| {},
+        );
+        assert_eq!(attempts, 1);
     }
 
     #[test]

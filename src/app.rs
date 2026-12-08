@@ -156,7 +156,6 @@ struct Active {
     settings: Settings,
     network: Network,
     engine: Option<Engine>,
-    _capture: Option<audio::Capture>,
     _screen: Option<ScreenCapture>,
     playback: Option<audio::PlaybackRecovery>,
     media: Arc<Media>,
@@ -175,6 +174,7 @@ struct App {
     pair_inbox: VecDeque<crate::network::PairRequest>,
     pair_result: Option<(String, String, mpsc::Receiver<Result<()>>)>,
     audio_outputs: Vec<String>,
+    audio_capture: Option<audio::Capture>,
     #[cfg(any(windows, target_os = "macos"))]
     tray: Option<crate::tray::Tray>,
     applied_history_limit: usize,
@@ -362,6 +362,7 @@ impl App {
             pair_inbox: VecDeque::new(),
             pair_result: None,
             audio_outputs: Vec::new(),
+            audio_capture: None,
             #[cfg(any(windows, target_os = "macos"))]
             tray: None,
             applied_history_limit: settings.history_limit,
@@ -502,8 +503,6 @@ impl App {
         let engine = Engine::start(&settings, &self.directory, &self.identity)?;
         let playback =
             (settings.audio && settings.role == Role::Server).then(audio::PlaybackRecovery::new);
-        let capture = (settings.audio && settings.role == Role::Client)
-            .then(|| audio::Capture::start(network.media_sender(), self.status_tx.clone()));
         let screen = (settings.share_screen && settings.role == Role::Client).then(|| {
             ScreenCapture::start(
                 network.media_sender(),
@@ -520,12 +519,57 @@ impl App {
             settings,
             network,
             engine: Some(engine),
-            _capture: capture,
             _screen: screen,
             playback,
             media,
         });
         Ok(())
+    }
+
+    fn audio_sharing(&self) -> audio::Sharing {
+        if let Some(capture) = &self.audio_capture {
+            return capture.sharing();
+        }
+        if self
+            .active
+            .as_ref()
+            .and_then(|active| active.network.audio_sender())
+            .is_some()
+        {
+            audio::Sharing::Off
+        } else {
+            audio::Sharing::Unavailable
+        }
+    }
+
+    fn toggle_audio_sharing(&mut self) {
+        if let Some(capture) = &self.audio_capture {
+            capture.stop();
+        } else if let Some(sender) = self
+            .active
+            .as_ref()
+            .and_then(|active| active.network.audio_sender())
+        {
+            match audio::Capture::start(sender, self.status_tx.clone()) {
+                Ok(capture) => self.audio_capture = Some(capture),
+                Err(error) => self.report(format!("无法启动系统音频采集：{error:#}")),
+            }
+        }
+    }
+
+    fn audio_sharing_control(&mut self, ui: &mut egui::Ui) {
+        let sharing = self.audio_sharing();
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(sharing.can_toggle(), egui::Button::new(sharing.action()))
+                .clicked()
+            {
+                self.toggle_audio_sharing();
+            }
+            if sharing == audio::Sharing::Unavailable {
+                ui.weak("主机的数据通道已连接后可开启");
+            }
+        });
     }
 
     fn save(&mut self) -> Result<()> {
@@ -620,6 +664,9 @@ impl App {
     }
 
     fn stop(&mut self) {
+        if let Some(capture) = &self.audio_capture {
+            capture.stop();
+        }
         self.pair_inbox.clear();
         if let Some(active) = &mut self.active {
             active.network.files.shutdown();
@@ -663,6 +710,13 @@ impl App {
     }
 
     fn tick(&mut self, ctx: &Gui) {
+        if self
+            .audio_capture
+            .as_ref()
+            .is_some_and(audio::Capture::is_finished)
+        {
+            self.audio_capture = None;
+        }
         if let Some(active) = self.active.as_mut()
             && let Some(playback) = active.playback.as_mut()
             && let Some(message) = playback.update(
@@ -1805,6 +1859,7 @@ impl App {
                     "已连接"
                 }
             ));
+            self.audio_sharing_control(ui);
             ui.label("新设备：先在设置中填写主机地址和指纹，再发送请求，由主机确认。");
             if ui
                 .add_enabled(
@@ -2115,6 +2170,13 @@ impl App {
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         heading(ui, "设置", "屏幕、音频和剪贴板权限按本机分别设置。");
+        if self.settings.role == Role::Client {
+            ui.group(|ui| {
+                ui.strong("系统音频共享");
+                self.audio_sharing_control(ui);
+                ui.weak("默认关闭，断开数据连接后不会自动恢复共享。");
+            });
+        }
         ui.group(|ui| self.shortcut_settings(ui));
         #[cfg(any(windows, target_os = "macos"))]
         ui.group(|ui| self.pet_reminder_settings(ui));
@@ -2285,7 +2347,6 @@ impl App {
                         &mut self.settings.capture_display,
                         &self.displays,
                     );
-                    ui.checkbox(&mut self.settings.audio, "将本机系统音频发送给主机");
                     #[cfg(target_os = "macos")]
                     ui.label("在「隐私与安全性」中允许屏幕与系统音频录制后重启应用。");
                 }
@@ -3117,6 +3178,14 @@ impl eframe::App for App {
                 self.play_pet_theater();
             }
         }
+        #[cfg(any(windows, target_os = "macos"))]
+        if self
+            .tray
+            .as_ref()
+            .is_some_and(crate::tray::Tray::take_audio_request)
+        {
+            self.toggle_audio_sharing();
+        }
         #[cfg(windows)]
         if forwarded_file.is_some() {
             root_visible = true;
@@ -3160,6 +3229,13 @@ impl eframe::App for App {
         if root_visible {
             self.draw_root(ctx, frame, file.as_ref(), inbox_count);
             self.shortcut_dialog(ctx);
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let sharing = self.audio_sharing();
+            if let Some(tray) = &mut self.tray {
+                tray.update_audio_sharing(sharing);
+            }
         }
         self.fullscreen(ctx);
         self.quick_panel(ctx);

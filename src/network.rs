@@ -461,6 +461,18 @@ impl Network {
         MediaSender(self.session.clone())
     }
 
+    pub fn audio_sender(&self) -> Option<AudioSender> {
+        if self.session.settings.role != Role::Client {
+            return None;
+        }
+        let links = self.session.links.lock().unwrap();
+        let link = links
+            .values()
+            .next()
+            .filter(|link| !link.media.is_closed())?;
+        Some(AudioSender(link.media.clone()))
+    }
+
     #[cfg(any(windows, target_os = "macos"))]
     pub fn send_pet_theater(&self, story: PetStory) -> bool {
         let links = self.session.links.lock().unwrap();
@@ -596,9 +608,6 @@ impl MediaSender {
                 Packet::Screen(frame) if *self.0.capture.borrow() => {
                     link.screen.send_replace(Some(frame));
                 }
-                Packet::Audio(_) => {
-                    let _ = link.media.try_send(packet);
-                }
                 Packet::ScreenError(_) => {
                     let _ = link.out.try_send(packet);
                 }
@@ -606,6 +615,36 @@ impl MediaSender {
             }
         }
     }
+}
+
+pub struct AudioSender(queue::Sender<Packet>);
+impl AudioSender {
+    pub fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+
+    pub fn send(&self, samples: Vec<u8>) {
+        let _ = self.0.try_send(Packet::Audio(samples));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn audio_sender_stays_closed_when_its_data_link_ends() {
+    let (sender, mut receiver) = queue::channel(1);
+    let sender = AudioSender(sender);
+    assert!(!sender.is_closed());
+    sender.send(vec![1, 2]);
+    assert!(matches!(receiver.try_recv(), Ok(Packet::Audio(samples)) if samples == [1, 2]));
+
+    drop(receiver);
+    let (_new_sender, mut new_receiver) = queue::channel::<Packet>(1);
+    assert!(sender.is_closed());
+    sender.send(vec![3, 4]);
+    assert!(matches!(
+        new_receiver.try_recv(),
+        Err(queue::error::TryRecvError::Empty)
+    ));
 }
 
 impl Session {
