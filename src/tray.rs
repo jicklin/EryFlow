@@ -227,13 +227,6 @@ impl Tray {
             }
             "quit" => {
                 exit.store(true, Ordering::Release);
-                #[cfg(windows)]
-                unsafe {
-                    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
-                    show(&menu_ctx, window);
-                    PostMessageW(window as _, WM_CLOSE, 0, 0);
-                }
-                #[cfg(not(windows))]
                 menu_ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
             }
             _ => {}

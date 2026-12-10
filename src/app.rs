@@ -179,7 +179,7 @@ struct App {
     #[cfg(any(windows, target_os = "macos"))]
     tray: Option<crate::tray::Tray>,
     #[cfg(any(windows, target_os = "macos"))]
-    port_lookup: crate::port_lookup::Panel,
+    port_lookup: crate::port_lookup::Window,
     applied_history_limit: usize,
     applied_history_capacity: Option<usize>,
     file_records: Vec<crate::transfer::Record>,
@@ -372,7 +372,7 @@ impl App {
             #[cfg(any(windows, target_os = "macos"))]
             tray: None,
             #[cfg(any(windows, target_os = "macos"))]
-            port_lookup: crate::port_lookup::Panel::default(),
+            port_lookup: crate::port_lookup::Window::default(),
             applied_history_limit: settings.history_limit,
             applied_history_capacity: settings.history_capacity_bytes(),
             file_records: Vec::new(),

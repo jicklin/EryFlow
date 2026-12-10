@@ -12,6 +12,8 @@ use std::{
 
 pub struct Engine {
     child: Child,
+    #[cfg(windows)]
+    _job: EngineJob,
     pub logs: mpsc::Receiver<String>,
 }
 
@@ -96,11 +98,23 @@ impl Engine {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000);
+            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+            command.creation_flags(CREATE_NO_WINDOW);
         }
+        #[cfg(windows)]
+        let job = EngineJob::new()?;
         let mut child = command
             .spawn()
             .with_context(|| format!("无法启动内置键鼠引擎：{}", executable.display()))?;
+        #[cfg(windows)]
+        if let Err(error) = job.assign(&child) {
+            // The engine may have exited before assignment. Preserve its startup diagnostics.
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        }
         let (send, logs) = mpsc::sync_channel(256);
         fn read(pipe: impl std::io::Read + Send + 'static, send: mpsc::SyncSender<String>) {
             std::thread::spawn(move || {
@@ -115,7 +129,12 @@ impl Engine {
         if let Some(pipe) = child.stderr.take() {
             read(pipe, send);
         }
-        Ok(Self { child, logs })
+        Ok(Self {
+            child,
+            #[cfg(windows)]
+            _job: job,
+            logs,
+        })
     }
 
     pub fn exited(&mut self) -> bool {
@@ -127,6 +146,82 @@ impl Drop for Engine {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[cfg(windows)]
+struct EngineJob(std::os::windows::io::OwnedHandle);
+
+#[cfg(windows)]
+impl EngineJob {
+    fn new() -> Result<Self> {
+        use std::{io, os::windows::io::FromRawHandle, ptr};
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        // The unnamed, non-inheritable job closes when EryFlow exits, including after a crash.
+        let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error()).context("无法创建键鼠引擎的进程组");
+        }
+        let handle = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(raw) };
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if unsafe {
+            SetInformationJobObject(
+                raw,
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error()).context("无法设置键鼠引擎随 EryFlow 退出");
+        }
+        Ok(Self(handle))
+    }
+
+    fn assign(&self, child: &Child) -> Result<()> {
+        use std::{io, os::windows::io::AsRawHandle};
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+
+        if unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), child.as_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error()).context("无法关联内置键鼠引擎的进程");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn closing_engine_job_terminates_child() -> Result<()> {
+    use std::os::windows::{io::AsRawHandle, process::CommandExt};
+    use windows_sys::Win32::{
+        Foundation::WAIT_OBJECT_0,
+        System::Threading::{CREATE_NO_WINDOW, WaitForSingleObject},
+    };
+
+    let job = EngineJob::new()?;
+    let mut child = Command::new("cmd.exe")
+        .args(["/d", "/c", "pause"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    let assigned = job.assign(&child);
+    let running = child.try_wait();
+    drop(job);
+    let stopped = unsafe { WaitForSingleObject(child.as_raw_handle(), 3000) } == WAIT_OBJECT_0;
+    if !stopped {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    assigned?;
+    ensure!(running?.is_none(), "测试子进程提前退出");
+    ensure!(stopped, "关闭进程组后测试子进程仍在运行");
+    Ok(())
 }
 
 fn executable() -> Result<PathBuf> {

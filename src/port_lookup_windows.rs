@@ -3,16 +3,20 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     ffi::OsString,
     io,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddrV6},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     os::windows::ffi::OsStringExt,
     path::PathBuf,
     ptr,
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, WAIT_OBJECT_0},
+    Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE,
+        WAIT_OBJECT_0,
+    },
     NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
-        MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+        GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP_STATE_DELETE_TCB, MIB_TCP_STATE_ESTAB,
+        MIB_TCP_STATE_LISTEN, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_LH, MIB_TCPROW_OWNER_PID,
+        MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID, SetTcpEntry, TCP_TABLE_OWNER_PID_ALL,
         UDP_TABLE_OWNER_PID,
     },
     Networking::WinSock::{AF_INET, AF_INET6},
@@ -60,17 +64,28 @@ fn table<Row: Copy>(read: impl Fn(*mut std::ffi::c_void, *mut u32) -> u32) -> Re
     bail!("端口表正在变化，请重试");
 }
 
+fn ipv4(address: u32, port: u32) -> SocketAddr {
+    SocketAddrV4::new(
+        Ipv4Addr::from(address.to_ne_bytes()),
+        u16::from_be(port as u16),
+    )
+    .into()
+}
+
+fn ipv6(address: [u8; 16], port: u32, scope_id: u32) -> SocketAddr {
+    SocketAddrV6::new(
+        Ipv6Addr::from(address),
+        u16::from_be(port as u16),
+        0,
+        u32::from_be(scope_id),
+    )
+    .into()
+}
+
 pub(super) fn bindings(port: Option<u16>) -> Result<Vec<Binding>> {
     let tcp = |family: u16| {
         move |buffer, size| unsafe {
-            GetExtendedTcpTable(
-                buffer,
-                size,
-                0,
-                family.into(),
-                TCP_TABLE_OWNER_PID_LISTENER,
-                0,
-            )
+            GetExtendedTcpTable(buffer, size, 0, family.into(), TCP_TABLE_OWNER_PID_ALL, 0)
         }
     };
     let udp = |family: u16| {
@@ -79,50 +94,107 @@ pub(super) fn bindings(port: Option<u16>) -> Result<Vec<Binding>> {
         }
     };
     let mut results = Vec::new();
-    let mut add = |protocol, bound_port, pid, address: &dyn Fn(u16) -> String| {
-        let bound_port = u16::from_be(bound_port as u16);
+    let mut add = |local: SocketAddr, pid, tcp_state: Option<u32>, remote: Option<SocketAddr>| {
+        let bound_port = local.port();
         if bound_port != 0 && port.is_none_or(|port| port == bound_port) {
             results.push(Binding {
                 port: bound_port,
-                protocol,
-                address: address(bound_port),
+                protocol: if tcp_state.is_some() {
+                    Protocol::Tcp
+                } else {
+                    Protocol::Udp
+                },
+                address: local.to_string(),
                 pid,
+                tcp_state,
+                remote: remote.filter(|remote| {
+                    tcp_state != Some(MIB_TCP_STATE_LISTEN as u32) && remote.port() != 0
+                }),
             });
         }
     };
     for row in table::<MIB_TCPROW_OWNER_PID>(tcp(AF_INET))? {
-        add(Protocol::Tcp, row.dwLocalPort, row.dwOwningPid, &|port| {
-            format!("{}:{port}", Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes()))
-        });
+        add(
+            ipv4(row.dwLocalAddr, row.dwLocalPort),
+            row.dwOwningPid,
+            Some(row.dwState),
+            Some(ipv4(row.dwRemoteAddr, row.dwRemotePort)),
+        );
     }
     for row in table::<MIB_TCP6ROW_OWNER_PID>(tcp(AF_INET6))? {
-        add(Protocol::Tcp, row.dwLocalPort, row.dwOwningPid, &|port| {
-            SocketAddrV6::new(
-                Ipv6Addr::from(row.ucLocalAddr),
-                port,
-                0,
-                u32::from_be(row.dwLocalScopeId),
-            )
-            .to_string()
-        });
+        add(
+            ipv6(row.ucLocalAddr, row.dwLocalPort, row.dwLocalScopeId),
+            row.dwOwningPid,
+            Some(row.dwState),
+            Some(ipv6(
+                row.ucRemoteAddr,
+                row.dwRemotePort,
+                row.dwRemoteScopeId,
+            )),
+        );
     }
     for row in table::<MIB_UDPROW_OWNER_PID>(udp(AF_INET))? {
-        add(Protocol::Udp, row.dwLocalPort, row.dwOwningPid, &|port| {
-            format!("{}:{port}", Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes()))
-        });
+        add(
+            ipv4(row.dwLocalAddr, row.dwLocalPort),
+            row.dwOwningPid,
+            None,
+            None,
+        );
     }
     for row in table::<MIB_UDP6ROW_OWNER_PID>(udp(AF_INET6))? {
-        add(Protocol::Udp, row.dwLocalPort, row.dwOwningPid, &|port| {
-            SocketAddrV6::new(
-                Ipv6Addr::from(row.ucLocalAddr),
-                port,
-                0,
-                u32::from_be(row.dwLocalScopeId),
-            )
-            .to_string()
-        });
+        add(
+            ipv6(row.ucLocalAddr, row.dwLocalPort, row.dwLocalScopeId),
+            row.dwOwningPid,
+            None,
+            None,
+        );
     }
     Ok(results)
+}
+
+fn disconnect_endpoints(binding: &Binding) -> Option<(SocketAddrV4, SocketAddrV4)> {
+    if binding.tcp_state != Some(MIB_TCP_STATE_ESTAB as u32) {
+        return None;
+    }
+    match (binding.address.parse::<SocketAddr>().ok()?, binding.remote?) {
+        (SocketAddr::V4(local), SocketAddr::V4(remote)) => Some((local, remote)),
+        _ => None,
+    }
+}
+
+pub(super) fn can_disconnect(binding: &Binding) -> bool {
+    disconnect_endpoints(binding).is_some()
+}
+
+pub(super) fn disconnect(entry: &Entry) -> Result<()> {
+    let binding = &entry.binding;
+    let (local, remote) = disconnect_endpoints(binding).context("只支持断开已连接的 IPv4 TCP")?;
+    let expected = entry.process.as_ref().context("无法确认进程身份")?;
+    let pid = binding.pid;
+    let handle = Handle::open(pid, 0)?;
+    require_same_process(expected, &handle.info(pid)?, pid)?;
+    ensure!(
+        bindings(Some(binding.port))?.contains(binding),
+        "连接已变化，请刷新列表"
+    );
+    require_same_process(expected, &handle.info(pid)?, pid)?;
+
+    // SetTcpEntry identifies an IPv4 connection by its local and remote endpoints.
+    let row = MIB_TCPROW_LH {
+        Anonymous: windows_sys::Win32::NetworkManagement::IpHelper::MIB_TCPROW_LH_0 {
+            dwState: MIB_TCP_STATE_DELETE_TCB as u32,
+        },
+        dwLocalAddr: u32::from_ne_bytes(local.ip().octets()),
+        dwLocalPort: u32::from(local.port().to_be()),
+        dwRemoteAddr: u32::from_ne_bytes(remote.ip().octets()),
+        dwRemotePort: u32::from(remote.port().to_be()),
+    };
+    let status = unsafe { SetTcpEntry(&row) };
+    match status {
+        0 => Ok(()),
+        ERROR_ACCESS_DENIED => bail!("Windows 要求管理员权限才能断开连接"),
+        _ => Err(io::Error::from_raw_os_error(status as i32)).context("系统拒绝断开连接"),
+    }
 }
 
 struct Handle(HANDLE);
@@ -326,6 +398,8 @@ fn finds_tcp_and_udp_bound_by_this_process() -> Result<()> {
             protocol,
             address: address.to_string(),
             pid: std::process::id(),
+            tcp_state: (protocol == Protocol::Tcp).then_some(MIB_TCP_STATE_LISTEN as u32),
+            remote: None,
         };
         let filtered = bindings(Some(address.port()))?;
         assert!(
@@ -336,5 +410,44 @@ fn finds_tcp_and_udp_bound_by_this_process() -> Result<()> {
         assert!(filtered.contains(&expected));
         assert!(all.iter().any(|entry| entry.binding == expected));
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn reads_both_ends_of_an_established_loopback_connection() -> Result<()> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let server_address = listener.local_addr()?;
+    let client = std::net::TcpStream::connect(server_address)?;
+    let client_address = client.local_addr()?;
+    let (_accepted, peer) = listener.accept()?;
+    assert_eq!(peer, client_address);
+
+    let rows = bindings(None)?;
+    for (local, remote) in [
+        (client_address, server_address),
+        (server_address, client_address),
+    ] {
+        let binding = rows
+            .iter()
+            .find(|row| {
+                row.pid == std::process::id()
+                    && row.address == local.to_string()
+                    && row.remote == Some(remote)
+            })
+            .context("未找到回环连接端点")?;
+        assert_eq!(binding.tcp_state, Some(MIB_TCP_STATE_ESTAB as u32));
+        assert!(can_disconnect(binding));
+    }
+    let listener = rows
+        .iter()
+        .find(|row| {
+            row.pid == std::process::id()
+                && row.address == server_address.to_string()
+                && row.tcp_state == Some(MIB_TCP_STATE_LISTEN as u32)
+        })
+        .context("未找到回环监听")?;
+    assert_eq!(listener.remote, None);
+    assert!(!can_disconnect(listener));
     Ok(())
 }

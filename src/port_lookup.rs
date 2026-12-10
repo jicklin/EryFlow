@@ -1,17 +1,27 @@
 use anyhow::{Context, Result, ensure};
-use eframe::egui::{self, ViewportBuilder, ViewportCommand, ViewportId, WindowLevel};
+use eframe::egui;
+#[cfg(target_os = "macos")]
+use eframe::egui::{ViewportBuilder, ViewportCommand, ViewportId, WindowLevel};
 use std::{
     collections::HashMap,
     path::PathBuf,
     sync::mpsc::{self, Receiver, TryRecvError},
 };
 
+#[cfg(windows)]
+#[path = "port_lookup_connections.rs"]
+mod connections;
 #[cfg(target_os = "macos")]
 #[path = "port_lookup_macos.rs"]
 mod platform;
 #[cfg(windows)]
 #[path = "port_lookup_windows.rs"]
 mod platform;
+
+#[cfg(windows)]
+pub use connections::Window;
+#[cfg(target_os = "macos")]
+pub type Window = Panel;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Protocol {
@@ -34,6 +44,10 @@ struct Binding {
     protocol: Protocol,
     address: String,
     pid: u32,
+    #[cfg(windows)]
+    tcp_state: Option<u32>,
+    #[cfg(windows)]
+    remote: Option<std::net::SocketAddr>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,8 +129,28 @@ fn require_same_process(expected: &Process, current: &Process, pid: u32) -> Resu
 }
 
 enum Action {
-    Lookup,
     End(Entry),
+    #[cfg(windows)]
+    Disconnect(Entry),
+}
+
+impl Action {
+    fn perform(self) -> (String, bool) {
+        match self {
+            Self::End(entry) => {
+                let pid = entry.binding.pid;
+                match platform::end(entry.binding.port, &entry) {
+                    Ok(()) => (format!("已结束 PID {pid}"), false),
+                    Err(error) => (format!("未能结束 PID {pid}：{error:#}"), true),
+                }
+            }
+            #[cfg(windows)]
+            Self::Disconnect(entry) => match platform::disconnect(&entry) {
+                Ok(()) => ("已断开 TCP 连接".into(), false),
+                Err(error) => (format!("未能断开连接：{error:#}"), true),
+            },
+        }
+    }
 }
 
 #[derive(Default)]
@@ -125,14 +159,18 @@ pub struct Panel {
     focus: bool,
     input: String,
     results: Option<(Option<u16>, Vec<Entry>)>,
-    confirmation: Option<(Option<u16>, Entry)>,
+    confirmation: Option<(Option<u16>, Action)>,
     pending: Option<Receiver<Reply>>,
     notice: Option<(String, bool)>,
+    #[cfg(windows)]
+    filter: connections::Filter,
+    #[cfg(windows)]
+    visible_rows: Option<Vec<usize>>,
 }
 
 struct Reply {
     port: Option<u16>,
-    ended: Option<(u32, Result<()>)>,
+    notice: Option<(String, bool)>,
     entries: Result<Vec<Entry>>,
 }
 
@@ -142,28 +180,29 @@ impl Panel {
         self.focus = true;
     }
 
-    fn start(&mut self, ctx: &egui::Context, port: Option<u16>, action: Action) {
+    fn start(&mut self, ctx: &egui::Context, port: Option<u16>, action: Option<Action>) {
         let (send, receive) = mpsc::channel();
+        #[cfg(windows)]
+        let viewport = ctx.viewport_id();
+        #[cfg(target_os = "macos")]
+        let viewport = ViewportId::ROOT;
         let ctx = ctx.clone();
         let worker = std::thread::Builder::new()
             .name("port-lookup".into())
             .spawn(move || {
-                let ended = match action {
-                    Action::Lookup => None,
-                    Action::End(entry) => {
-                        Some((entry.binding.pid, platform::end(entry.binding.port, &entry)))
-                    }
-                };
+                let notice = action.map(Action::perform);
                 let entries = lookup(port);
                 let _ = send.send(Reply {
                     port,
-                    ended,
+                    notice,
                     entries,
                 });
-                ctx.request_repaint();
+                ctx.request_repaint_of(viewport);
             });
         self.notice = None;
-        self.results = None;
+        if cfg!(target_os = "macos") {
+            self.results = None;
+        }
         match worker {
             Ok(_) => self.pending = Some(receive),
             Err(error) => self.notice = Some((format!("无法启动查询：{error}"), true)),
@@ -179,22 +218,27 @@ impl Panel {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
                 self.pending = None;
+                self.results = None;
+                #[cfg(windows)]
+                {
+                    self.visible_rows = None;
+                }
                 self.notice = Some(("端口操作意外中断，请重新查询".into(), true));
                 return;
             }
         };
         self.pending = None;
-        if let Some((pid, ended)) = reply.ended {
-            self.notice = Some(match ended {
-                Ok(()) => (format!("已结束 PID {pid}"), false),
-                Err(error) => (format!("未能结束 PID {pid}：{error:#}"), true),
-            });
+        #[cfg(windows)]
+        {
+            self.visible_rows = None;
         }
+        self.notice = reply.notice;
         match reply.entries {
             Ok(entries) => self.results = Some((reply.port, entries)),
             Err(error) => {
+                self.results = None;
                 let (previous, _) = self.notice.take().unwrap_or_default();
-                let separator = if previous.is_empty() { "" } else { "；" };
+                let separator = if previous.is_empty() { "" } else { "。" };
                 self.notice = Some((
                     format!("{previous}{separator}查询端口失败：{error:#}"),
                     true,
@@ -203,6 +247,7 @@ impl Panel {
         }
     }
 
+    #[cfg(target_os = "macos")]
     pub fn show(&mut self, ctx: &egui::Context) -> Option<String> {
         self.collect();
         if !self.open {
@@ -217,155 +262,176 @@ impl Panel {
         ctx.show_viewport_immediate(
             ViewportId::from_hash_of("eryflow-port-lookup"),
             builder,
-            |panel, _| {
-                if panel.input(|input| input.viewport().close_requested())
-                    || (self.confirmation.is_none()
-                        && panel.input(|input| input.key_pressed(egui::Key::Escape)))
-                {
-                    self.open = false;
-                    self.confirmation = None;
-                    return None;
-                }
-                let mut copy = None;
-                egui::CentralPanel::default().show(panel, |ui| {
-                    ui.heading("本机端口查询");
-                    ui.weak("查 TCP 监听和 UDP 绑定，不连接目标地址。");
-                    let busy = self.pending.is_some();
-                    ui.horizontal(|ui| {
-                        let input = ui.add_enabled(
-                            !busy,
-                            egui::TextEdit::singleline(&mut self.input)
-                                .hint_text("8080 或 http://localhost:8080/")
-                                .desired_width(210.0)
-                                .char_limit(2048),
-                        );
-                        if self.focus {
-                            panel.send_viewport_cmd(ViewportCommand::Focus);
-                            input.request_focus();
-                            self.focus = false;
-                        }
-                        if input.changed() {
-                            self.results = None;
-                            self.notice = None;
-                        }
-                        let enter = input.lost_focus()
-                            && ui.input(|keys| keys.key_pressed(egui::Key::Enter));
-                        if ui
-                            .add_enabled(!busy, egui::Button::new("查询端口"))
-                            .clicked()
-                            || (!busy && enter)
-                        {
-                            match parse_port(&self.input) {
-                                Ok(port) => self.start(panel, Some(port), Action::Lookup),
-                                Err(error) => self.notice = Some((error.to_string(), true)),
-                            }
-                        }
-                        let label = if matches!(self.results, Some((None, _))) {
-                            "刷新列表"
-                        } else {
-                            "列出全部"
-                        };
-                        if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
-                            self.start(panel, None, Action::Lookup);
-                        }
-                    });
-                    if self.pending.is_some() {
-                        ui.spinner();
-                    }
-                    if let Some((notice, error)) = &self.notice {
-                        if *error {
-                            ui.colored_label(egui::Color32::LIGHT_RED, notice);
-                        } else {
-                            ui.label(notice);
-                        }
-                    }
-                    let Some((port, entries)) = &self.results else {
-                        return;
-                    };
-                    ui.separator();
-                    if entries.is_empty() {
-                        if let Some(port) = port {
-                            ui.label(format!(
-                                "未发现端口 {port} 的监听或绑定项；不保证该端口可绑定。"
-                            ));
-                        } else {
-                            ui.label("未发现可见的 TCP 监听或 UDP 绑定项。");
-                        }
-                        return;
-                    }
-                    if port.is_none() {
-                        ui.weak(format!(
-                            "{} 条监听或绑定记录，按端口号排序。",
-                            entries.len()
-                        ));
-                    }
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        for entry in entries {
-                            ui.group(|ui| {
-                                let binding = &entry.binding;
-                                let name = entry.process.as_ref().map_or("未知进程", Process::name);
-                                ui.strong(format!(
-                                    "{}  {}",
-                                    binding.protocol.label(),
-                                    binding.address
-                                ));
-                                ui.label(format!("{name} · PID {}", binding.pid));
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui.small_button("复制 PID").clicked() {
-                                        copy = Some(binding.pid.to_string());
-                                    }
-                                    if ui.small_button("复制地址").clicked() {
-                                        copy = Some(binding.address.clone());
-                                    }
-                                    let allowed = entry
-                                        .process
-                                        .as_ref()
-                                        .is_some_and(|process| process.can_end(binding.pid));
-                                    if ui
-                                        .add_enabled(
-                                            allowed,
-                                            egui::Button::new("结束进程…").small(),
-                                        )
-                                        .on_disabled_hover_text("进程受保护，或无法确认其身份")
-                                        .clicked()
-                                    {
-                                        self.confirmation = Some((*port, entry.clone()));
-                                    }
-                                });
-                            });
-                        }
-                    });
-                });
-                if let Some((port, entry)) = self.confirmation.take() {
-                    let name = entry.process.as_ref().map_or("未知进程", Process::name);
-                    let dialog = egui::Modal::new(egui::Id::new("confirm-end-port-process")).show(
-                        panel,
-                        |ui| {
-                            ui.heading("确认结束进程？");
-                            ui.label(format!(
-                                "{name}（PID {}）· {}",
-                                entry.binding.pid, entry.binding.address
-                            ));
-                            ui.label(
-                                "这会结束整个进程，不只是释放这个端口。未保存的数据可能丢失。",
-                            );
-                            ui.horizontal(|ui| {
-                                let cancelled = ui.button("取消").clicked();
-                                let confirmed = ui.button("确认结束").clicked();
-                                (confirmed, cancelled)
-                            })
-                            .inner
-                        },
-                    );
-                    if dialog.inner.0 {
-                        self.start(panel, port, Action::End(entry));
-                    } else if !dialog.inner.1 && !dialog.should_close() {
-                        self.confirmation = Some((port, entry));
-                    }
-                }
-                copy
-            },
+            |panel, _| self.draw(panel),
         )
+    }
+
+    fn draw(&mut self, panel: &egui::Context) -> Option<String> {
+        if panel.input(|input| input.viewport().close_requested())
+            || (self.confirmation.is_none()
+                && panel.input(|input| input.key_pressed(egui::Key::Escape)))
+        {
+            self.open = false;
+            self.confirmation = None;
+            return None;
+        }
+        #[cfg(windows)]
+        let copy = self.show_connections(panel);
+        #[cfg(target_os = "macos")]
+        let copy = self.show_bindings(panel);
+        if let Some((port, action)) = self.confirmation.take() {
+            let dialog = egui::Modal::new(egui::Id::new("confirm-port-action")).show(panel, |ui| {
+                let confirm = match &action {
+                    Action::End(entry) => {
+                        ui.heading("确认结束进程？");
+                        let name = entry.process.as_ref().map_or("未知进程", Process::name);
+                        ui.label(format!(
+                            "{name}（PID {}）· {}",
+                            entry.binding.pid, entry.binding.address
+                        ));
+                        ui.label("这会结束整个进程，未保存的数据可能丢失。");
+                        "确认结束"
+                    }
+                    #[cfg(windows)]
+                    Action::Disconnect(entry) => {
+                        ui.heading("确认断开 TCP 连接？");
+                        let binding = &entry.binding;
+                        let name = entry.process.as_ref().map_or("未知进程", Process::name);
+                        let remote = binding
+                            .remote
+                            .map(|address| address.to_string())
+                            .unwrap_or_default();
+                        ui.label(format!("{name}（PID {}）", binding.pid));
+                        ui.label(format!("{} → {remote}", binding.address));
+                        "确认断开"
+                    }
+                };
+                ui.horizontal(|ui| {
+                    let cancelled = ui.button("取消").clicked();
+                    let confirmed = ui.button(confirm).clicked();
+                    (confirmed, cancelled)
+                })
+                .inner
+            });
+            if dialog.inner.0 {
+                self.start(panel, port, Some(action));
+            } else if !dialog.inner.1 && !dialog.should_close() {
+                self.confirmation = Some((port, action));
+            }
+        }
+        copy
+    }
+
+    fn show_notice(&self, ui: &mut egui::Ui) {
+        if let Some((notice, error)) = &self.notice {
+            if *error {
+                ui.colored_label(ui.visuals().error_fg_color, notice);
+            } else {
+                ui.label(notice);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn show_bindings(&mut self, panel: &egui::Context) -> Option<String> {
+        let mut copy = None;
+        egui::CentralPanel::default().show(panel, |ui| {
+            ui.heading("本机端口查询");
+            ui.weak("查 TCP 监听和 UDP 绑定，不连接目标地址。");
+            let busy = self.pending.is_some();
+            ui.horizontal(|ui| {
+                let input = ui.add_enabled(
+                    !busy,
+                    egui::TextEdit::singleline(&mut self.input)
+                        .hint_text("8080 或 http://localhost:8080/")
+                        .desired_width(210.0)
+                        .char_limit(2048),
+                );
+                if self.focus {
+                    panel.send_viewport_cmd(ViewportCommand::Focus);
+                    input.request_focus();
+                    self.focus = false;
+                }
+                if input.changed() {
+                    self.results = None;
+                    self.notice = None;
+                }
+                let enter =
+                    input.lost_focus() && ui.input(|keys| keys.key_pressed(egui::Key::Enter));
+                if ui
+                    .add_enabled(!busy, egui::Button::new("查询端口"))
+                    .clicked()
+                    || (!busy && enter)
+                {
+                    match parse_port(&self.input) {
+                        Ok(port) => self.start(panel, Some(port), None),
+                        Err(error) => self.notice = Some((error.to_string(), true)),
+                    }
+                }
+                let label = if matches!(self.results, Some((None, _))) {
+                    "刷新列表"
+                } else {
+                    "列出全部"
+                };
+                if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
+                    self.start(panel, None, None);
+                }
+            });
+            if self.pending.is_some() {
+                ui.spinner();
+            }
+            self.show_notice(ui);
+            let Some((port, entries)) = &self.results else {
+                return;
+            };
+            ui.separator();
+            if entries.is_empty() {
+                if let Some(port) = port {
+                    ui.label(format!(
+                        "未发现端口 {port} 的监听或绑定项；不保证该端口可绑定。"
+                    ));
+                } else {
+                    ui.label("未发现可见的 TCP 监听或 UDP 绑定项。");
+                }
+                return;
+            }
+            if port.is_none() {
+                ui.weak(format!(
+                    "{} 条监听或绑定记录，按端口号排序。",
+                    entries.len()
+                ));
+            }
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for entry in entries {
+                    ui.group(|ui| {
+                        let binding = &entry.binding;
+                        let name = entry.process.as_ref().map_or("未知进程", Process::name);
+                        ui.strong(format!("{}  {}", binding.protocol.label(), binding.address));
+                        ui.label(format!("{name} · PID {}", binding.pid));
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.small_button("复制 PID").clicked() {
+                                copy = Some(binding.pid.to_string());
+                            }
+                            if ui.small_button("复制地址").clicked() {
+                                copy = Some(binding.address.clone());
+                            }
+                            let allowed = entry
+                                .process
+                                .as_ref()
+                                .is_some_and(|process| process.can_end(binding.pid));
+                            if ui
+                                .add_enabled(allowed, egui::Button::new("结束进程…").small())
+                                .on_disabled_hover_text("进程受保护，或无法确认其身份")
+                                .clicked()
+                            {
+                                self.confirmation = Some((*port, Action::End(entry.clone())));
+                            }
+                        });
+                    });
+                }
+            });
+        });
+        copy
     }
 }
 
