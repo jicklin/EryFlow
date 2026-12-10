@@ -139,6 +139,7 @@ enum Job {
     Poll(ClipPolicy, bool),
     Copy(Arc<Clip>, Option<Weak<()>>),
     QuickCopy(Arc<Clip>, u64),
+    DeveloperText(String),
 }
 
 pub enum Outcome {
@@ -182,6 +183,13 @@ impl Worker {
                             generation,
                             desktop.copy(&clip, || true).map(|_| ()),
                         )),
+                        Job::DeveloperText(text) => {
+                            let message = match desktop.copy_developer_text(text) {
+                                Ok(()) => "已复制开发工具结果（仅本机）。".into(),
+                                Err(error) => format!("写入剪贴板失败：{error:#}"),
+                            };
+                            Some(Outcome::Notice(message))
+                        }
                         Job::Copy(clip, session) => {
                             let active = || {
                                 session
@@ -235,6 +243,9 @@ impl Worker {
     }
     pub fn quick_copy(&self, clip: Arc<Clip>, generation: u64) -> Result<()> {
         self.submit(Job::QuickCopy(clip, generation))
+    }
+    pub fn copy_developer_text(&self, text: String) -> Result<()> {
+        self.submit(Job::DeveloperText(text))
     }
     fn submit(&self, job: Job) -> Result<()> {
         match self
@@ -371,6 +382,22 @@ impl Desktop {
             });
         }
         None
+    }
+
+    fn copy_developer_text(&mut self, text: String) -> Result<()> {
+        let clip = Clip {
+            kind: ClipKind::Text,
+            data: text.into_bytes(),
+        };
+        if clip.data.is_empty() {
+            self.clipboard.clear()?;
+            self.staged_files = None;
+            self.last = None;
+            self.sequence = sequence();
+        } else {
+            self.copy(&clip, || true)?;
+        }
+        Ok(())
     }
 
     fn copy(&mut self, clip: &Clip, active: impl Fn() -> bool) -> Result<bool> {

@@ -6,6 +6,7 @@ mod clip_preview;
 mod clipboard;
 mod config;
 mod deskflow;
+mod dev_clipboard;
 mod discovery;
 mod favorites;
 mod file_clip;
@@ -21,6 +22,8 @@ mod pet;
 mod pet_news;
 #[cfg(any(windows, target_os = "macos"))]
 mod pet_todo;
+#[cfg(any(windows, target_os = "macos"))]
+mod port_lookup;
 mod screen;
 #[cfg(windows)]
 mod shell_send;
@@ -29,9 +32,9 @@ mod system_font;
 mod transfer;
 #[cfg(any(windows, target_os = "macos"))]
 mod tray;
-mod wire;
 #[cfg(windows)]
 mod windows_loop;
+mod wire;
 
 fn main() -> anyhow::Result<()> {
     let result = app::run();

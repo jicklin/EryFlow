@@ -3,6 +3,7 @@ use crate::{
     clipboard::{self, History, Outcome, Worker},
     config::{self, Peer, Role, Settings},
     deskflow::{self, Engine},
+    dev_clipboard,
     favorites::Favorites,
     identity::Identity,
     network::{Event, Media, Network},
@@ -177,6 +178,8 @@ struct App {
     audio_capture: Option<audio::Capture>,
     #[cfg(any(windows, target_os = "macos"))]
     tray: Option<crate::tray::Tray>,
+    #[cfg(any(windows, target_os = "macos"))]
+    port_lookup: crate::port_lookup::Panel,
     applied_history_limit: usize,
     applied_history_capacity: Option<usize>,
     file_records: Vec<crate::transfer::Record>,
@@ -197,6 +200,7 @@ struct App {
     history: History,
     favorites: Option<Favorites>,
     clip_tab: ClipTab,
+    dev_clipboard: dev_clipboard::Panel,
     favorite_query: String,
     favorite_draft: Option<FavoriteDraft>,
     delete_favorite: Option<usize>,
@@ -246,6 +250,7 @@ struct QuickPanel {
     copying: bool,
     error: String,
     tab: ClipTab,
+    developer: dev_clipboard::Panel,
 }
 
 impl QuickPanel {
@@ -314,6 +319,7 @@ enum ClipTab {
     #[default]
     History,
     Favorites,
+    Developer,
 }
 
 #[derive(Default)]
@@ -365,6 +371,8 @@ impl App {
             audio_capture: None,
             #[cfg(any(windows, target_os = "macos"))]
             tray: None,
+            #[cfg(any(windows, target_os = "macos"))]
+            port_lookup: crate::port_lookup::Panel::default(),
             applied_history_limit: settings.history_limit,
             applied_history_capacity: settings.history_capacity_bytes(),
             file_records: Vec::new(),
@@ -385,6 +393,7 @@ impl App {
             history,
             favorites: None,
             clip_tab: ClipTab::History,
+            dev_clipboard: dev_clipboard::Panel::default(),
             favorite_query: String::new(),
             favorite_draft: None,
             delete_favorite: None,
@@ -2573,11 +2582,18 @@ impl App {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.clip_tab, ClipTab::History, "历史记录");
             ui.selectable_value(&mut self.clip_tab, ClipTab::Favorites, "收藏夹");
+            ui.selectable_value(&mut self.clip_tab, ClipTab::Developer, "开发工具");
         });
         ui.add_space(8.0);
-        if self.clip_tab == ClipTab::Favorites {
-            self.favorites_page(ui);
-            return;
+        match self.clip_tab {
+            ClipTab::Favorites => return self.favorites_page(ui),
+            ClipTab::Developer => {
+                if let Some(output) = self.dev_clipboard.show(ui) {
+                    self.copy_developer_output(output);
+                }
+                return;
+            }
+            ClipTab::History => {}
         }
         ui.horizontal(|ui| {
             let search = ui.add(
@@ -2758,6 +2774,17 @@ impl App {
         }
     }
 
+    fn copy_developer_output(&mut self, output: String) {
+        if let Err(error) = self
+            .desktop
+            .as_ref()
+            .context("无法打开系统剪贴板")
+            .and_then(|worker| worker.copy_developer_text(output))
+        {
+            self.report(format!("复制失败：{error:#}"));
+        }
+    }
+
     fn history_matches(history: &History, search: &str) -> Vec<usize> {
         let query = search.trim().to_lowercase();
         let mut indices: Vec<_> = history
@@ -2811,26 +2838,35 @@ impl App {
                 input.viewport().close_requested() || input.key_pressed(egui::Key::Escape)
             }) {
                 self.quick.open = false;
+                self.quick.developer = dev_clipboard::Panel::default();
                 return;
             }
             egui::TopBottomPanel::top("quick-search").show(panel, |ui| {
                 ui.horizontal(|ui| {
-                    ui.strong("快捷剪贴板");
                     let previous = self.quick.tab;
                     ui.selectable_value(&mut self.quick.tab, ClipTab::History, "历史");
                     ui.selectable_value(&mut self.quick.tab, ClipTab::Favorites, "收藏夹");
+                    ui.selectable_value(&mut self.quick.tab, ClipTab::Developer, "开发工具");
                     if previous != self.quick.tab {
                         self.quick.selected = 0;
                         self.quick.focus = true;
                         self.quick.error.clear();
                     }
                 });
+                if self.quick.tab == ClipTab::Developer {
+                    if self.quick.focus {
+                        panel.send_viewport_cmd(ViewportCommand::Focus);
+                        self.quick.focus = false;
+                    }
+                    return;
+                }
                 let search = ui.add(
                     egui::TextEdit::singleline(&mut self.quick.query)
                         .desired_width(f32::INFINITY)
                         .hint_text(match self.quick.tab {
                             ClipTab::History => "搜索内容、文件名、类型或设备",
                             ClipTab::Favorites => "搜索收藏名称或内容",
+                            ClipTab::Developer => unreachable!(),
                         }),
                 );
                 if self.quick.focus {
@@ -2842,6 +2878,16 @@ impl App {
                     self.quick.selected = 0;
                 }
             });
+            if self.quick.tab == ClipTab::Developer {
+                egui::CentralPanel::default().show(panel, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        if let Some(output) = self.quick.developer.show(ui) {
+                            self.copy_developer_output(output);
+                        }
+                    });
+                });
+                return;
+            }
             egui::TopBottomPanel::bottom("quick-help").show(panel, |ui| {
                 if self.quick.copying {
                     ui.label("正在写入系统剪贴板…");
@@ -2858,6 +2904,7 @@ impl App {
                     .favorites
                     .as_ref()
                     .map_or_else(Vec::new, |items| items.matches(&self.quick.query)),
+                ClipTab::Developer => unreachable!(),
             };
             let down = panel.input(|input| input.key_pressed(egui::Key::ArrowDown));
             let up = panel.input(|input| input.key_pressed(egui::Key::ArrowUp));
@@ -2873,6 +2920,7 @@ impl App {
                 .input(|input| input.key_pressed(egui::Key::Enter))
                 .then(|| indices.get(self.quick.selected).copied())
                 .flatten();
+            let mut inspect = None;
             egui::CentralPanel::default().show(panel, |ui| {
                 if indices.is_empty() {
                     ui.weak(match tab {
@@ -2947,19 +2995,31 @@ impl App {
                                 Some(image) => egui::Button::new((image, label)),
                                 None => egui::Button::new(label),
                             };
-                        if ui
+                        let response = ui
                             .add_sized(
                                 [ui.available_width(), row_height],
                                 button.selected(row == self.quick.selected).truncate(),
                             )
-                            .on_hover_ui(|ui| self.clipboard_previews.show_hover(ui, &entry.clip))
-                            .clicked()
-                        {
+                            .on_hover_ui(|ui| self.clipboard_previews.show_hover(ui, &entry.clip));
+                        if response.clicked() {
                             pick = Some(index);
+                        }
+                        if dev_clipboard::Panel::accepts(&entry.clip) {
+                            response.context_menu(|ui| {
+                                if ui.button("用开发工具打开").clicked() {
+                                    inspect = Some(index);
+                                    ui.close();
+                                }
+                            });
                         }
                     }
                 });
             });
+            if let Some(index) = inspect {
+                self.quick.developer.load(&self.history.entries[index].clip);
+                self.quick.tab = ClipTab::Developer;
+                return;
+            }
             if !self.quick.copying
                 && let Some(clip) = pick.and_then(|index| match tab {
                     ClipTab::History => self
@@ -2973,6 +3033,7 @@ impl App {
                         .entries()
                         .get(index)
                         .map(|entry| entry.clip()),
+                    ClipTab::Developer => unreachable!(),
                 })
             {
                 match self
@@ -3006,6 +3067,7 @@ impl App {
             .then_some(indices[self.selected]);
         let mut remove = None;
         let mut favorite = None;
+        let mut inspect = None;
         for (row, index) in indices.into_iter().enumerate() {
             let entry = &mut self.history.entries[index];
             let snippet = Self::history_preview(entry);
@@ -3034,6 +3096,17 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     if ui.small_button("复制").clicked() {
                         copy = Some(index);
+                    }
+                    if entry.clip.kind == ClipKind::Text
+                        && ui
+                            .add_enabled(
+                                dev_clipboard::Panel::accepts(&entry.clip),
+                                egui::Button::new("开发工具…").small(),
+                            )
+                            .on_disabled_hover_text("最多 128 KiB 纯文本")
+                            .clicked()
+                    {
+                        inspect = Some(index);
                     }
                     if entry.clip.kind == ClipKind::Text
                         && self.favorites.is_some()
@@ -3076,6 +3149,10 @@ impl App {
         }
         if let Some(index) = copy {
             self.copy_clip(self.history.entries[index].clip.clone());
+        }
+        if let Some(index) = inspect {
+            self.dev_clipboard.load(&self.history.entries[index].clip);
+            self.clip_tab = ClipTab::Developer;
         }
         if let Some(index) = favorite {
             let text = String::from_utf8_lossy(&self.history.entries[index].clip.data);
@@ -3165,6 +3242,9 @@ impl eframe::App for App {
         #[cfg(any(windows, target_os = "macos"))]
         if let Some(tray) = &self.tray {
             root_visible &= !tray.handle_close(ctx) && !tray.root_hidden();
+            if tray.take_port_lookup_request() {
+                self.port_lookup.open();
+            }
             if tray.take_inbox_request() {
                 self.page = Page::Inbox;
             }
@@ -3239,6 +3319,13 @@ impl eframe::App for App {
         }
         self.fullscreen(ctx);
         self.quick_panel(ctx);
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(text) = self.port_lookup.show(ctx) {
+            self.copy_clip(Arc::new(crate::wire::Clip {
+                kind: ClipKind::Text,
+                data: text.into_bytes(),
+            }));
+        }
         self.clipboard_previews.end_pass(
             (root_visible && self.page == Page::Clipboard && self.clip_tab == ClipTab::History)
                 || (self.quick.open && self.quick.tab == ClipTab::History),

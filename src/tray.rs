@@ -28,6 +28,7 @@ pub struct Tray {
     audio_requested: Arc<AtomicBool>,
     audio_item: MenuItem,
     audio_sharing: Sharing,
+    port_lookup_requested: Arc<AtomicBool>,
 }
 
 #[cfg(windows)]
@@ -146,6 +147,7 @@ impl Tray {
         let audio_sharing = Sharing::Unavailable;
         let audio_item = MenuItem::with_id("audio-sharing", audio_sharing.action(), false, None);
         menu.append(&audio_item)?;
+        menu.append(&MenuItem::with_id("port-lookup", "端口查询", true, None))?;
         menu.append(&MenuItem::with_id("pet-todo", "宠物待办", true, None))?;
         let pet_news_item = MenuItem::with_id("pet-news", "宠物小报", true, None);
         menu.append(&pet_news_item)?;
@@ -175,6 +177,8 @@ impl Tray {
         let inbox = inbox_requested.clone();
         let audio_requested = Arc::new(AtomicBool::new(false));
         let audio = audio_requested.clone();
+        let port_lookup_requested = Arc::new(AtomicBool::new(false));
+        let port_lookup = port_lookup_requested.clone();
         let menu_ctx = ctx.clone();
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| match event.id.as_ref() {
             "show" => {
@@ -203,6 +207,10 @@ impl Tray {
             }
             "audio-sharing" => {
                 audio.store(true, Ordering::Release);
+                menu_ctx.request_repaint_of(ViewportId::ROOT);
+            }
+            "port-lookup" => {
+                port_lookup.store(true, Ordering::Release);
                 menu_ctx.request_repaint_of(ViewportId::ROOT);
             }
             "pet-theater" => {
@@ -272,11 +280,16 @@ impl Tray {
             audio_requested,
             audio_item,
             audio_sharing,
+            port_lookup_requested,
         })
     }
 
     pub fn take_audio_request(&self) -> bool {
         self.audio_requested.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn take_port_lookup_request(&self) -> bool {
+        self.port_lookup_requested.swap(false, Ordering::AcqRel)
     }
 
     pub fn update_audio_sharing(&mut self, sharing: Sharing) {
