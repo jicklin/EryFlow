@@ -7,6 +7,8 @@ use crate::{
     favorites::Favorites,
     identity::Identity,
     network::{Event, Media, Network},
+    remote_session::{RemotePhase, RemoteToken},
+    remote_view::{self, ShareAction, Viewer},
     screen::ScreenCapture,
     wire::ClipKind,
 };
@@ -138,6 +140,7 @@ pub fn run() -> Result<()> {
 enum Page {
     Files,
     Devices,
+    Remote,
     Inbox,
     Settings,
     Clipboard,
@@ -215,6 +218,9 @@ struct App {
     mirror_texture: Option<egui::TextureHandle>,
     mirror_time: Instant,
     mirror_bounds: Option<egui::Rect>,
+    remote_viewer: Viewer,
+    remote_capture: Option<(RemoteToken, ScreenCapture)>,
+    remote_permission_error: Option<(RemoteToken, String)>,
     query: String,
     logs: VecDeque<String>,
     note: String,
@@ -234,6 +240,7 @@ struct App {
 
 #[derive(Clone)]
 struct Display {
+    id: u32,
     label: String,
     bounds: egui::Rect,
 }
@@ -408,6 +415,9 @@ impl App {
             mirror_texture: None,
             mirror_time: Instant::now(),
             mirror_bounds: None,
+            remote_viewer: Viewer::default(),
+            remote_capture: None,
+            remote_permission_error: None,
             query: String::new(),
             logs: VecDeque::new(),
             note: String::new(),
@@ -509,7 +519,14 @@ impl App {
             media.clone(),
             lounge_stock,
         )?;
-        let engine = Engine::start(&settings, &self.directory, &self.identity)?;
+        let engine = settings
+            .input_sharing
+            .then(|| Engine::start(&settings, &self.directory, &self.identity));
+        let (engine, engine_error) = match engine {
+            Some(Ok(engine)) => (Some(engine), None),
+            Some(Err(error)) => (None, Some(error)),
+            None => (None, None),
+        };
         let playback =
             (settings.audio && settings.role == Role::Server).then(audio::PlaybackRecovery::new);
         let screen = (settings.share_screen && settings.role == Role::Client).then(|| {
@@ -527,12 +544,65 @@ impl App {
             clipboard_session: Arc::new(()),
             settings,
             network,
-            engine: Some(engine),
+            engine,
             _screen: screen,
             playback,
             media,
         });
+        if let Some(error) = engine_error {
+            self.report(format!("无法启动跨屏键鼠，数据连接继续运行：{error:#}"));
+        }
         Ok(())
+    }
+
+    fn set_input_sharing(&mut self, enabled: bool) -> Result<()> {
+        let mut persisted = self
+            .active
+            .as_ref()
+            .map_or_else(|| self.settings.clone(), |active| active.settings.clone());
+        persisted.input_sharing = enabled;
+        config::save(&self.directory.join("settings.json"), &persisted)?;
+        self.settings.input_sharing = enabled;
+        self.mirror(None);
+        self.input_connected.clear();
+        if let Some(active) = &mut self.active {
+            active.settings.input_sharing = enabled;
+            drop(active.engine.take());
+            if enabled {
+                active.engine = Some(Engine::start(
+                    &active.settings,
+                    &self.directory,
+                    &self.identity,
+                )?);
+            }
+        }
+        Ok(())
+    }
+
+    fn input_sharing_control(&mut self, ui: &mut egui::Ui) {
+        let mut enabled = self.settings.input_sharing;
+        ui.horizontal_wrapped(|ui| {
+            if ui.checkbox(&mut enabled, "启用跨屏键鼠共享").changed() {
+                match self.set_input_sharing(enabled) {
+                    Ok(()) => self.report(if enabled {
+                        "已启用跨屏键鼠共享。"
+                    } else {
+                        "已关闭跨屏键鼠共享。"
+                    }),
+                    Err(error) => self.report(format!("无法更新跨屏键鼠共享：{error:#}")),
+                }
+            }
+            if enabled
+                && self
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.engine.is_none())
+                && ui.button("重试启动键鼠").clicked()
+                && let Err(error) = self.set_input_sharing(true)
+            {
+                self.report(format!("无法启动跨屏键鼠：{error:#}"));
+            }
+        });
     }
 
     fn audio_sharing(&self) -> audio::Sharing {
@@ -673,6 +743,14 @@ impl App {
     }
 
     fn stop(&mut self) {
+        if let Some(active) = &self.active
+            && let Some(status) = active.network.remote_status()
+        {
+            active.network.end_remote(status.token);
+        }
+        self.remote_capture = None;
+        self.remote_permission_error = None;
+        self.remote_viewer = Viewer::default();
         if let Some(capture) = &self.audio_capture {
             capture.stop();
         }
@@ -695,13 +773,15 @@ impl App {
         if let Some(active) = &mut self.active {
             self.input_connected.clear();
             drop(active.engine.take());
-            active.engine = Some(Engine::start(
-                &self.settings,
-                &self.directory,
-                &self.identity,
-            )?);
             active.settings.peers.clone_from(&self.settings.peers);
             active.network.update_pet_layout(&self.settings);
+            if active.settings.input_sharing {
+                active.engine = Some(Engine::start(
+                    &active.settings,
+                    &self.directory,
+                    &self.identity,
+                )?);
+            }
         }
         Ok(())
     }
@@ -830,16 +910,13 @@ impl App {
         if engine_failure.is_some() || exited {
             let reason = engine_failure
                 .unwrap_or("键鼠引擎已退出。请查看运行日志；检查端口占用和系统权限。");
-            if let Some(active) = &mut self.active
-                && active.settings.role == Role::Server
-            {
+            if let Some(active) = &mut self.active {
                 drop(active.engine.take());
                 self.input_connected.clear();
                 self.mirror(None);
-                self.report(format!("{reason} 数据连接保留，可在设备页重试应用布局。"));
-            } else {
-                self.stop();
-                self.report(reason);
+                self.report(format!(
+                    "{reason} 数据连接继续运行，可在「远程桌面」或「设置」重试启动键鼠。"
+                ));
             }
         }
         for event in events {
@@ -1403,6 +1480,172 @@ impl App {
         }
     }
 
+    fn remote_page(&mut self, ui: &mut egui::Ui) {
+        heading(ui, "远程桌面", "选择已配对的在线电脑，连接需由对方确认。");
+        ui.group(|ui| self.input_sharing_control(ui));
+        ui.group(|ui| {
+            let mut display = self.settings.remote_display;
+            display_selector(ui, "本机共享的显示器", &mut display, &self.displays);
+            if display != self.settings.remote_display {
+                let mut persisted = self
+                    .active
+                    .as_ref()
+                    .map_or_else(|| self.settings.clone(), |active| active.settings.clone());
+                persisted.remote_display = display;
+                match config::save(&self.directory.join("settings.json"), &persisted) {
+                    Ok(()) => {
+                        self.settings.remote_display = display;
+                        if let Some(active) = &mut self.active {
+                            active.settings.remote_display = display;
+                        }
+                    }
+                    Err(error) => self.report(format!("无法保存显示器设置：{error:#}")),
+                }
+            }
+            if ui.button("刷新显示器").clicked() {
+                self.displays = displays();
+            }
+        });
+        let Some(active) = &self.active else {
+            ui.label("先启动连接，等待已配对设备上线。");
+            return;
+        };
+        let network = &active.network;
+        let status = network.remote_status();
+        if let Some(status) = &status {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(match status.phase {
+                    RemotePhase::Requested => format!("正在等待 {} 确认…", status.peer),
+                    RemotePhase::Incoming => {
+                        format!("{} 请求控制本机，请在确认窗口处理。", status.peer)
+                    }
+                    RemotePhase::Sharing => format!("{} 正在控制本机。", status.peer),
+                    RemotePhase::Viewing => format!("已打开 {} 的远程桌面。", status.peer),
+                });
+                if ui
+                    .button(if status.phase == RemotePhase::Requested {
+                        "取消请求"
+                    } else {
+                        "结束会话"
+                    })
+                    .clicked()
+                {
+                    network.end_remote(status.token);
+                }
+            });
+        }
+        let notice = network.remote_notice();
+        if !notice.is_empty() {
+            ui.label(notice);
+        }
+        ui.add_space(12.0);
+        ui.heading("直连设备");
+        let targets = network.remote_targets();
+        if targets.is_empty() {
+            ui.weak("没有已连接的设备。");
+        }
+        let mut request = None;
+        for (name, supported) in targets {
+            ui.push_id(&name, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(&name);
+                    let button = if supported {
+                        "请求远程控制"
+                    } else {
+                        "对方版本不支持"
+                    };
+                    if ui
+                        .add_enabled(supported && status.is_none(), egui::Button::new(button))
+                        .clicked()
+                    {
+                        request = Some(name.clone());
+                    }
+                });
+            });
+        }
+        if let Some(peer) = request
+            && let Err(error) = network.request_remote(&peer)
+        {
+            self.report(format!("无法请求远程桌面：{error:#}"));
+        }
+    }
+
+    fn remote_windows(&mut self, ctx: &Gui) {
+        let Some(active) = &self.active else { return };
+        let network = &active.network;
+        let status = network.remote_status();
+        if !status.as_ref().is_some_and(|status| {
+            status.phase == RemotePhase::Sharing
+                && self
+                    .remote_capture
+                    .as_ref()
+                    .is_some_and(|(token, _)| *token == status.token)
+        }) {
+            self.remote_capture = None;
+        }
+        if !status
+            .as_ref()
+            .is_some_and(|status| status.phase == RemotePhase::Viewing)
+        {
+            self.remote_viewer = Viewer::default();
+        }
+        let Some(status) = status else {
+            self.remote_permission_error = None;
+            return;
+        };
+        let display = self
+            .displays
+            .get(active.settings.remote_display.saturating_sub(1));
+        let permission_error = self
+            .remote_permission_error
+            .as_ref()
+            .filter(|(token, _)| *token == status.token)
+            .map(|(_, text)| text.as_str());
+        match status.phase {
+            RemotePhase::Viewing => self.remote_viewer.show(ctx, network, &status),
+            RemotePhase::Incoming | RemotePhase::Sharing => match remote_view::share_window(
+                ctx,
+                &status,
+                display.map(|display| display.label.as_str()),
+                permission_error,
+            ) {
+                Some(ShareAction::Allow) if status.phase == RemotePhase::Incoming => {
+                    if let Err(error) = crate::remote_input::check_permission() {
+                        self.remote_permission_error = Some((status.token, error.to_string()));
+                        return;
+                    }
+                    self.remote_permission_error = None;
+                    let result = (|| {
+                        let display_id = display.context("找不到所选显示器，请刷新显示器列表")?.id;
+                        network.respond_remote(status.token, true)?;
+                        ScreenCapture::start_remote(
+                            network.remote_capture(),
+                            status.token,
+                            display_id,
+                        )
+                    })();
+                    match result {
+                        Ok(capture) => self.remote_capture = Some((status.token, capture)),
+                        Err(error) => {
+                            network.fail_remote(status.token, format!("无法开始共享：{error:#}"));
+                        }
+                    }
+                }
+                Some(ShareAction::End) => {
+                    if status.phase == RemotePhase::Incoming {
+                        let _ = network.respond_remote(status.token, false);
+                    } else {
+                        network.end_remote(status.token);
+                    }
+                    self.remote_capture = None;
+                }
+                _ => {}
+            },
+            RemotePhase::Requested => {}
+        }
+        ctx.request_repaint_after(Duration::from_millis(30));
+    }
+
     fn fullscreen(&mut self, ctx: &Gui) {
         let id = ViewportId::from_hash_of("eryflow-client-desktop");
         let (Some(texture), Some(target)) = (&self.mirror_texture, &self.mirror_target) else {
@@ -1767,6 +2010,10 @@ impl App {
         let active = self.active.as_mut().unwrap();
         active.settings = settings;
         drop(active.engine.take());
+        if !active.settings.input_sharing {
+            self.report(format!("已接受 {name} 的配对申请。"));
+            return Ok(());
+        }
         match Engine::start(&active.settings, &self.directory, &self.identity) {
             Ok(engine) => {
                 active.engine = Some(engine);
@@ -1801,7 +2048,11 @@ impl App {
             ui.weak("没有待处理的配对申请。");
         } else {
             ui.label("请在申请方电脑上核对指纹，确认是你正在添加的设备。");
-            ui.weak("接受后会保存配对并短暂重连键鼠，现有数据连接不受影响。");
+            ui.weak(if self.settings.input_sharing {
+                "接受后会保存配对并短暂重连跨屏键鼠。"
+            } else {
+                "接受后会保存配对，客户端可以连接数据通道。"
+            });
         }
         let mut choice = None;
         for (index, request) in self.pair_inbox.iter().enumerate() {
@@ -1857,7 +2108,9 @@ impl App {
         if self.settings.role == Role::Client {
             ui.label(format!(
                 "键鼠：{}　　数据：{}",
-                if self.input_connected.is_empty() {
+                if !self.settings.input_sharing {
+                    "已关闭"
+                } else if self.input_connected.is_empty() {
                     "未连接"
                 } else {
                     "已连接"
@@ -1888,7 +2141,7 @@ impl App {
         self.layout_diagram(ui);
         ui.label("主机固定在 (0,0)。拖动客户端屏幕，或编辑下方列 / 行，然后应用布局。");
         let changed = self.active.as_ref().is_none_or(|active| {
-            active.engine.is_none()
+            (active.settings.input_sharing && active.engine.is_none())
                 || active
                     .settings
                     .peers
@@ -1899,7 +2152,7 @@ impl App {
         if ui
             .add_enabled(
                 changed,
-                egui::Button::new(if self.active.is_some() {
+                egui::Button::new(if self.active.is_some() && self.settings.input_sharing {
                     "应用布局（键鼠短暂重连）"
                 } else {
                     "保存布局"
@@ -1908,7 +2161,7 @@ impl App {
             .clicked()
         {
             match self.apply_layout() {
-                Ok(()) => self.report(if self.active.is_some() {
+                Ok(()) => self.report(if self.active.is_some() && self.settings.input_sharing {
                     "已保存布局，键鼠正在重新连接。"
                 } else {
                     "布局已保存。"
@@ -1969,7 +2222,7 @@ impl App {
                 let connection = self.active.as_ref()
                     .and_then(|active| active.network.client_connection(&peer.name));
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(if input { "键鼠：已连接" } else { "键鼠：未连接" });
+                    ui.label(if !self.settings.input_sharing { "键鼠：已关闭" } else if input { "键鼠：已连接" } else { "键鼠：未连接" });
                     ui.label(if connection.is_some() { "数据：已连接" } else { "数据：未连接" });
                     if let Some(connection) = &connection {
                         use crate::network::ClientLatency;
@@ -2179,6 +2432,7 @@ impl App {
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         heading(ui, "设置", "屏幕、音频和剪贴板权限按本机分别设置。");
+        ui.group(|ui| self.input_sharing_control(ui));
         if self.settings.role == Role::Client {
             ui.group(|ui| {
                 ui.strong("系统音频共享");
@@ -3318,6 +3572,7 @@ impl eframe::App for App {
             }
         }
         self.fullscreen(ctx);
+        self.remote_windows(ctx);
         self.quick_panel(ctx);
         #[cfg(any(windows, target_os = "macos"))]
         if let Some(text) = self.port_lookup.show(ctx) {
@@ -3381,6 +3636,7 @@ impl App {
         let inbox = inbox_label(inbox_count);
         let pages = [
             (Page::Devices, "设备与布局"),
+            (Page::Remote, "远程桌面"),
             (Page::Inbox, inbox.as_str()),
             (Page::Clipboard, "剪贴板"),
             (
@@ -3500,6 +3756,7 @@ impl App {
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.page {
                         Page::Devices => self.devices(ui, file_drag_position(ctx, frame)),
+                        Page::Remote => self.remote_page(ui),
                         Page::Inbox => self.inbox_page(ui, file),
                         Page::Files => self.files_page(ui),
                         Page::Settings => self.settings_page(ui),
@@ -3791,6 +4048,7 @@ fn displays() -> Vec<Display> {
                     position,
                     Vec2::new(width as f32 / scale, height as f32 / scale),
                 ),
+                id: monitor.id().ok()?,
             })
         })
         .collect()

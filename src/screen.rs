@@ -1,10 +1,12 @@
 use crate::{
     network::MediaSender,
+    remote_input::InputState,
+    remote_session::{RemoteDesk, RemoteToken},
     wire::{MAX_SCREEN, Packet},
 };
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -75,6 +77,83 @@ impl ScreenCapture {
             worker: Some(worker),
         }
     }
+
+    pub fn start_remote(
+        desk: Arc<Mutex<RemoteDesk>>,
+        token: RemoteToken,
+        display_id: u32,
+    ) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = std::thread::Builder::new()
+            .name("remote-desktop-capture".into())
+            .spawn({
+                let stop = stop.clone();
+                move || {
+                    let get_monitor = || -> anyhow::Result<_> {
+                        let monitor = xcap::Monitor::all()?
+                            .into_iter()
+                            .find(|monitor| monitor.id().is_ok_and(|id| id == display_id))
+                            .context("没有找到选择的显示器")?;
+                        let bounds = monitor_bounds(&monitor)?;
+                        anyhow::ensure!(bounds.2 > 0 && bounds.3 > 0, "显示器不可用");
+                        Ok((monitor, bounds))
+                    };
+                    let (monitor, initial_bounds) = match get_monitor() {
+                        Ok(value) => value,
+                        Err(error) => {
+                            desk.lock().unwrap().end(
+                                token,
+                                &format!("屏幕采集失败：{error:#}"),
+                                true,
+                            );
+                            return;
+                        }
+                    };
+                    let mut input = InputState::default();
+                    while !stop.load(Ordering::Acquire) {
+                        let start = std::time::Instant::now();
+                        if desk.lock().unwrap().capture() != Some(token) {
+                            break;
+                        }
+                        let frame = (|| {
+                            let current = monitor_bounds(&monitor)?;
+                            anyhow::ensure!(current == initial_bounds, "显示器位置或大小已更改");
+                            let frame = jpeg(&monitor)?;
+                            anyhow::ensure!(frame.len() <= MAX_SCREEN, "画面超过大小限制");
+                            Ok::<_, anyhow::Error>(frame)
+                        })();
+                        {
+                            let mut desk = desk.lock().unwrap();
+                            match frame {
+                                Ok(frame) => desk.send_frame(token, frame),
+                                Err(error) => {
+                                    desk.end(token, &format!("屏幕采集失败：{error:#}"), true);
+                                    break;
+                                }
+                            }
+                            desk.apply_input(token, |event| input.apply(event, initial_bounds));
+                        }
+                        std::thread::sleep(
+                            Duration::from_millis(55).saturating_sub(start.elapsed()),
+                        );
+                    }
+                }
+            })?;
+        Ok(Self {
+            stop,
+            worker: Some(worker),
+        })
+    }
+}
+
+fn monitor_bounds(monitor: &xcap::Monitor) -> xcap::XCapResult<(i32, i32, u32, u32)> {
+    Ok((
+        monitor.x()?,
+        monitor.y()?,
+        monitor.width()?,
+        monitor.height()?,
+    ))
 }
 impl Drop for ScreenCapture {
     fn drop(&mut self) {

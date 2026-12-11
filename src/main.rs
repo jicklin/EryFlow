@@ -24,6 +24,9 @@ mod pet_news;
 mod pet_todo;
 #[cfg(any(windows, target_os = "macos"))]
 mod port_lookup;
+mod remote_input;
+mod remote_session;
+mod remote_view;
 mod screen;
 #[cfg(windows)]
 mod shell_send;

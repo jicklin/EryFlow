@@ -1,0 +1,422 @@
+use crate::wire::{self, Packet, RemoteInput, RemoteMessage};
+use anyhow::{Result, ensure};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, watch};
+
+const APPROVAL_TIME: Duration = Duration::from_secs(30);
+const FRAME_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_INPUTS: usize = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemotePhase {
+    Requested,
+    Incoming,
+    Viewing,
+    Sharing,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct RemoteToken {
+    pub link: u64,
+    pub id: u64,
+}
+
+pub struct RemoteStatus {
+    pub peer: String,
+    pub token: RemoteToken,
+    pub phase: RemotePhase,
+}
+
+#[derive(Clone)]
+pub(super) struct RemoteLink {
+    pub commands: mpsc::Sender<Packet>,
+    pub input: mpsc::Sender<Packet>,
+    pub screen: watch::Sender<Option<Packet>>,
+}
+
+struct Session {
+    status: RemoteStatus,
+    link: RemoteLink,
+    deadline: Instant,
+    last_input: Instant,
+    frame: Option<Vec<u8>>,
+    has_frame: bool,
+    inputs: Vec<RemoteInput>,
+}
+
+#[derive(Default)]
+pub(super) struct RemoteDesk {
+    current: Option<Session>,
+    pub notice: String,
+}
+
+impl RemoteDesk {
+    pub fn status(&mut self) -> Option<RemoteStatus> {
+        self.expire();
+        let status = &self.current.as_ref()?.status;
+        Some(RemoteStatus {
+            peer: status.peer.clone(),
+            token: status.token,
+            phase: status.phase,
+        })
+    }
+
+    fn expire(&mut self) {
+        if let Some(session) = &self.current
+            && (Instant::now() >= session.deadline
+                || (session.status.phase == RemotePhase::Sharing
+                    && session.last_input.elapsed() >= FRAME_TIMEOUT))
+        {
+            self.end(
+                session.status.token,
+                match session.status.phase {
+                    RemotePhase::Incoming | RemotePhase::Requested => "远程桌面请求已超时。",
+                    _ => "远程桌面会话已超时。",
+                },
+                true,
+            );
+        }
+    }
+
+    fn begin(&mut self, peer: &str, token: RemoteToken, phase: RemotePhase, link: &RemoteLink) {
+        self.notice.clear();
+        self.current = Some(Session {
+            status: RemoteStatus {
+                peer: peer.into(),
+                token,
+                phase,
+            },
+            link: link.clone(),
+            deadline: Instant::now() + APPROVAL_TIME,
+            last_input: Instant::now(),
+            frame: None,
+            has_frame: false,
+            inputs: Vec::new(),
+        });
+    }
+
+    pub fn request(
+        &mut self,
+        peer: &str,
+        link_id: u64,
+        host: bool,
+        link: &RemoteLink,
+    ) -> Result<()> {
+        self.expire();
+        ensure!(self.current.is_none(), "请先结束当前远程桌面请求或会话");
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = (NEXT.fetch_add(1, Ordering::Relaxed) << 1) | u64::from(!host);
+        link.commands
+            .try_send(Packet::Remote(id, RemoteMessage::Request))?;
+        self.begin(
+            peer,
+            RemoteToken { link: link_id, id },
+            RemotePhase::Requested,
+            link,
+        );
+        Ok(())
+    }
+
+    pub fn respond(&mut self, token: RemoteToken, allow: bool) -> Result<()> {
+        self.expire();
+        let session = self.current.as_mut().filter(|session| {
+            session.status.token == token && session.status.phase == RemotePhase::Incoming
+        });
+        let Some(session) = session else {
+            anyhow::bail!("远程桌面请求已结束")
+        };
+        if allow {
+            session
+                .link
+                .commands
+                .try_send(Packet::Remote(token.id, RemoteMessage::Accept))?;
+            session.status.phase = RemotePhase::Sharing;
+            session.deadline = Instant::now() + FRAME_TIMEOUT;
+            session.last_input = Instant::now();
+        } else {
+            self.end(token, "已拒绝远程桌面请求。", true);
+        }
+        Ok(())
+    }
+
+    pub fn end(&mut self, token: RemoteToken, notice: &str, notify: bool) {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|session| session.status.token == token)
+        {
+            let session = self.current.take().unwrap();
+            session.link.screen.send_replace(None);
+            if notify {
+                let _ = session
+                    .link
+                    .commands
+                    .try_send(Packet::Remote(token.id, RemoteMessage::End));
+            }
+            self.notice = notice.into();
+        }
+    }
+
+    pub fn disconnected(&mut self, link: u64) {
+        if let Some(session) = &self.current
+            && session.status.token.link == link
+        {
+            self.end(
+                session.status.token,
+                "设备数据连接已断开，远程桌面已结束。",
+                false,
+            );
+        }
+    }
+
+    pub fn receive(
+        &mut self,
+        peer: &str,
+        token: RemoteToken,
+        host: bool,
+        link: &RemoteLink,
+        message: RemoteMessage,
+    ) {
+        self.expire();
+        if matches!(message, RemoteMessage::Request) {
+            // Assign opposite halves of the session ID space to the two connection roles.
+            if token.id <= 1 || token.id & 1 != u64::from(host) {
+                return;
+            }
+            if self.current.is_none() {
+                self.begin(peer, token, RemotePhase::Incoming, link);
+            } else if self
+                .current
+                .as_ref()
+                .is_some_and(|session| session.status.token != token)
+            {
+                let _ = link
+                    .commands
+                    .try_send(Packet::Remote(token.id, RemoteMessage::End));
+            }
+            return;
+        }
+        let Some(session) = self
+            .current
+            .as_mut()
+            .filter(|session| session.status.token == token)
+        else {
+            return;
+        };
+        match message {
+            RemoteMessage::Accept if session.status.phase == RemotePhase::Requested => {
+                session.status.phase = RemotePhase::Viewing;
+                session.deadline = Instant::now() + FRAME_TIMEOUT;
+            }
+            RemoteMessage::End => self.end(token, "对方结束或拒绝了远程桌面请求。", false),
+            RemoteMessage::Frame(frame)
+                if session.status.phase == RemotePhase::Viewing
+                    && frame.len() <= wire::MAX_SCREEN
+                    && frame.starts_with(b"\xff\xd8") =>
+            {
+                session.frame = Some(frame);
+            }
+            RemoteMessage::Input(inputs)
+                if session.status.phase == RemotePhase::Sharing && session.has_frame =>
+            {
+                if inputs.len() > MAX_INPUTS.saturating_sub(session.inputs.len()) {
+                    self.end(token, "远程输入过多，会话已结束。", true);
+                } else {
+                    session.last_input = Instant::now();
+                    session.inputs.extend(inputs);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn frame(&mut self, token: RemoteToken) -> Option<Vec<u8>> {
+        self.expire();
+        self.current
+            .as_mut()
+            .filter(|session| session.status.token == token)?
+            .frame
+            .take()
+    }
+
+    pub fn frame_decoded(&mut self, token: RemoteToken) {
+        if let Some(session) = self.current.as_mut().filter(|session| {
+            session.status.token == token && session.status.phase == RemotePhase::Viewing
+        }) {
+            session.has_frame = true;
+            session.deadline = Instant::now() + FRAME_TIMEOUT;
+        }
+    }
+
+    pub fn capture(&mut self) -> Option<RemoteToken> {
+        self.expire();
+        self.current
+            .as_ref()
+            .filter(|session| session.status.phase == RemotePhase::Sharing)
+            .map(|session| session.status.token)
+    }
+
+    pub fn send_frame(&mut self, token: RemoteToken, frame: Vec<u8>) {
+        if self.capture() == Some(token) {
+            let session = self.current.as_mut().unwrap();
+            session
+                .link
+                .screen
+                .send_replace(Some(Packet::Remote(token.id, RemoteMessage::Frame(frame))));
+            session.has_frame = true;
+            session.deadline = Instant::now() + FRAME_TIMEOUT;
+        }
+    }
+
+    pub fn apply_input(
+        &mut self,
+        token: RemoteToken,
+        mut apply: impl FnMut(RemoteInput) -> Result<()>,
+    ) {
+        if self.capture() != Some(token) {
+            return;
+        }
+        let session = self.current.as_mut().unwrap();
+        for input in std::mem::take(&mut session.inputs) {
+            if let Err(error) = apply(input) {
+                self.end(token, &format!("远程输入失败：{error:#}"), true);
+                break;
+            }
+        }
+    }
+
+    pub fn can_send_input(&mut self, token: RemoteToken) -> bool {
+        self.expire();
+        self.current.as_ref().is_some_and(|session| {
+            session.status.token == token
+                && session.status.phase == RemotePhase::Viewing
+                && session.has_frame
+        })
+    }
+
+    pub fn send_input(&mut self, token: RemoteToken, inputs: Vec<RemoteInput>) -> Result<()> {
+        self.expire();
+        let Some(session) = self.current.as_ref().filter(|session| {
+            session.status.token == token
+                && session.status.phase == RemotePhase::Viewing
+                && session.has_frame
+        }) else {
+            anyhow::bail!("远程桌面未就绪")
+        };
+        if inputs.len() > MAX_INPUTS
+            || session
+                .link
+                .input
+                .try_send(Packet::Remote(token.id, RemoteMessage::Input(inputs)))
+                .is_err()
+        {
+            self.end(token, "数据连接繁忙，已结束远程控制。", true);
+            anyhow::bail!("数据连接繁忙");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_requires_local_approval_a_frame_and_the_same_connection() -> Result<()> {
+        let (commands, mut command_in) = mpsc::channel(8);
+        let (input, _) = mpsc::channel(4);
+        let (screen, frames) = watch::channel(None);
+        let link = RemoteLink {
+            commands,
+            input,
+            screen,
+        };
+        let mut desk = RemoteDesk::default();
+        let token = RemoteToken { link: 7, id: 3 };
+        let other = RemoteToken { link: 9, ..token };
+        let input = || RemoteMessage::Input(vec![RemoteInput::Release]);
+
+        desk.receive("viewer", token, true, &link, RemoteMessage::Request);
+        desk.receive("viewer", token, true, &link, RemoteMessage::Accept);
+        desk.receive("viewer", token, true, &link, input());
+        desk.send_frame(token, vec![255, 216]);
+        assert!(frames.borrow().is_none());
+        assert_eq!(desk.status().unwrap().phase, RemotePhase::Incoming);
+        assert!(desk.respond(other, true).is_err());
+
+        desk.respond(token, true)?;
+        assert!(matches!(
+            command_in.try_recv()?,
+            Packet::Remote(3, RemoteMessage::Accept)
+        ));
+        desk.receive("viewer", token, true, &link, input());
+        desk.send_frame(token, vec![255, 216]);
+        assert!(frames.borrow().is_some());
+        desk.receive("other", other, true, &link, input());
+        desk.apply_input(token, |_| {
+            panic!("input queued before consent or from another link")
+        });
+        desk.receive("viewer", token, true, &link, input());
+        let mut applied = 0;
+        desk.apply_input(token, |_| {
+            applied += 1;
+            Ok(())
+        });
+        assert_eq!(applied, 1);
+
+        desk.receive("viewer", token, true, &link, input());
+        desk.disconnected(token.link);
+        desk.apply_input(token, |_| panic!("input applied after disconnect"));
+        assert!(frames.borrow().is_none());
+        assert!(desk.status().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn viewing_requires_acceptance_and_a_decoded_frame() -> Result<()> {
+        let (commands, mut command_in) = mpsc::channel(8);
+        let (input, mut input_in) = mpsc::channel(4);
+        let link = RemoteLink {
+            commands,
+            input,
+            screen: watch::channel(None).0,
+        };
+        let mut desk = RemoteDesk::default();
+        desk.request("sharer", 7, false, &link)?;
+        let token = desk.status().unwrap().token;
+        assert!(matches!(
+            command_in.try_recv()?,
+            Packet::Remote(_, RemoteMessage::Request)
+        ));
+        desk.receive(
+            "sharer",
+            token,
+            false,
+            &link,
+            RemoteMessage::Frame(vec![255, 216]),
+        );
+        assert!(desk.frame(token).is_none());
+        desk.receive("sharer", token, false, &link, RemoteMessage::Accept);
+        assert!(desk.send_input(token, vec![]).is_err());
+        desk.receive(
+            "sharer",
+            token,
+            false,
+            &link,
+            RemoteMessage::Frame(vec![255, 216]),
+        );
+        assert!(desk.frame(token).is_some());
+        desk.frame_decoded(token);
+        desk.send_input(token, vec![RemoteInput::Release])?;
+        assert!(matches!(
+            input_in.try_recv()?,
+            Packet::Remote(_, RemoteMessage::Input(_))
+        ));
+        desk.receive("sharer", token, false, &link, RemoteMessage::End);
+        assert!(!desk.can_send_input(token));
+        Ok(())
+    }
+}

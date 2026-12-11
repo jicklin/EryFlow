@@ -60,6 +60,8 @@ pub enum Packet {
         pet_cinema: bool,
         #[serde(default)]
         latency_probe: bool,
+        #[serde(default)]
+        remote_desktop: bool,
     },
     Policy(ClipPolicy),
     Clipboard {
@@ -92,6 +94,118 @@ pub enum Packet {
     PetCinema,
     LatencyProbe(u64),
     LatencyReply(u64),
+    Remote(u64, RemoteMessage),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub enum RemoteMessage {
+    Request,
+    Accept,
+    End,
+    Frame(#[serde(with = "serde_bytes")] Vec<u8>),
+    Input(Vec<RemoteInput>),
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum RemoteInput {
+    Move(ScreenPoint),
+    Button(ScreenPoint, MouseButton, bool),
+    Wheel(ScreenPoint, i16, i16),
+    Key(RemoteKey, bool),
+    Modifiers(u8),
+    Release,
+}
+
+pub type ScreenPoint = [u16; 2];
+pub const MOD_CTRL: u8 = 1;
+pub const MOD_SHIFT: u8 = 2;
+pub const MOD_ALT: u8 = 4;
+pub const MOD_SUPER: u8 = 8;
+pub const MOD_MASK: u8 = MOD_CTRL | MOD_SHIFT | MOD_ALT | MOD_SUPER;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum RemoteKey {
+    A,
+    B,
+    C,
+    D,
+    E,
+    F,
+    G,
+    H,
+    I,
+    J,
+    K,
+    L,
+    M,
+    N,
+    O,
+    P,
+    Q,
+    R,
+    S,
+    T,
+    U,
+    V,
+    W,
+    X,
+    Y,
+    Z,
+    Num0,
+    Num1,
+    Num2,
+    Num3,
+    Num4,
+    Num5,
+    Num6,
+    Num7,
+    Num8,
+    Num9,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
+    ArrowUp,
+    Escape,
+    Tab,
+    Backspace,
+    Enter,
+    Space,
+    Insert,
+    Delete,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Comma,
+    Backslash,
+    Slash,
+    OpenBracket,
+    CloseBracket,
+    Backtick,
+    Minus,
+    Period,
+    Equals,
+    Semicolon,
+    Quote,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,6 +335,7 @@ mod tests {
                 pet_lounge: Some(Furniture::Sofa.bit()),
                 pet_cinema: true,
                 latency_probe: true,
+                remote_desktop: true,
             },
         )
         .await?;
@@ -253,6 +368,7 @@ mod tests {
                 pet_lounge: Some(1),
                 pet_cinema: true,
                 latency_probe: true,
+                remote_desktop: true,
                 ..
             }
         ));
@@ -308,6 +424,7 @@ mod tests {
                 pet_movers: false,
                 pet_lounge: None,
                 pet_cinema: false,
+                remote_desktop: false,
                 ..
             }
         ));

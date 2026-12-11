@@ -1,8 +1,9 @@
 use crate::{
     config::{ClipPolicy, Role, Settings, normalize_pin},
     identity::{Identity, fingerprint},
+    remote_session::{RemoteDesk, RemoteLink, RemoteStatus, RemoteToken},
     transfer::{Command, Transfers},
-    wire::{self, Clip, FileMsg, Furniture, Packet, PetStory},
+    wire::{self, Clip, FileMsg, Furniture, Packet, PetStory, RemoteInput, RemoteMessage},
 };
 use anyhow::{Context, Result, ensure};
 use rustls::pki_types::ServerName;
@@ -129,6 +130,7 @@ struct Link {
     media: queue::Sender<Packet>,
     screen: watch::Sender<Option<Vec<u8>>>,
     screen_requested: watch::Sender<bool>,
+    remote: Option<RemoteLink>,
     policy: ClipPolicy,
 }
 
@@ -144,6 +146,7 @@ struct PeerHello {
     name: String,
     effects: PetEffects,
     latency_probe: bool,
+    remote_desktop: bool,
 }
 
 pub struct ClientConnection {
@@ -237,6 +240,7 @@ mod latency_tests {
 type Links = Arc<Mutex<HashMap<String, Link>>>;
 
 struct Session {
+    remote: Arc<Mutex<RemoteDesk>>,
     lounge_stock: watch::Sender<u8>,
     pet_epoch: std::time::Instant,
     pet_layout: Mutex<Vec<crate::config::Peer>>,
@@ -331,6 +335,7 @@ impl Network {
             )
         });
         let session = Arc::new(Session {
+            remote: Default::default(),
             lounge_stock: watch::channel(lounge_stock).0,
             pet_epoch: std::time::Instant::now(),
             pet_layout: Mutex::new(settings.peers.clone()),
@@ -461,6 +466,81 @@ impl Network {
         MediaSender(self.session.clone())
     }
 
+    pub fn remote_targets(&self) -> Vec<(String, bool)> {
+        let mut targets: Vec<_> = self
+            .session
+            .links
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, link)| (name.clone(), link.remote.is_some()))
+            .collect();
+        targets.sort_unstable();
+        targets
+    }
+
+    pub fn request_remote(&self, peer: &str) -> Result<()> {
+        let links = self.session.links.lock().unwrap();
+        let (id, link) = links
+            .get(peer)
+            .and_then(|link| Some((link.id, link.remote.as_ref()?)))
+            .context("设备已断开或版本不支持远程桌面")?;
+        self.session.remote.lock().unwrap().request(
+            peer,
+            id,
+            self.session.settings.role == Role::Server,
+            link,
+        )
+    }
+
+    pub fn remote_status(&self) -> Option<RemoteStatus> {
+        self.session.remote.lock().unwrap().status()
+    }
+
+    pub fn remote_notice(&self) -> String {
+        self.session.remote.lock().unwrap().notice.clone()
+    }
+
+    pub fn respond_remote(&self, token: RemoteToken, allow: bool) -> Result<()> {
+        self.session.remote.lock().unwrap().respond(token, allow)
+    }
+
+    pub fn end_remote(&self, token: RemoteToken) {
+        self.session
+            .remote
+            .lock()
+            .unwrap()
+            .end(token, "远程桌面已结束。", true);
+    }
+
+    pub fn fail_remote(&self, token: RemoteToken, notice: String) {
+        self.session
+            .remote
+            .lock()
+            .unwrap()
+            .end(token, &notice, true);
+    }
+
+    pub fn remote_frame(&self, token: RemoteToken) -> Option<Vec<u8>> {
+        self.session.remote.lock().unwrap().frame(token)
+    }
+
+    pub fn remote_frame_decoded(&self, token: RemoteToken) {
+        self.session.remote.lock().unwrap().frame_decoded(token);
+    }
+
+    pub fn remote_input(&self, token: RemoteToken, inputs: Vec<RemoteInput>) -> Result<()> {
+        self.session
+            .remote
+            .lock()
+            .unwrap()
+            .send_input(token, inputs)
+    }
+
+    pub(crate) fn remote_capture(&self) -> Arc<Mutex<RemoteDesk>> {
+        self.session.remote.clone()
+    }
+
     pub fn audio_sender(&self) -> Option<AudioSender> {
         if self.session.settings.role != Role::Client {
             return None;
@@ -587,6 +667,9 @@ impl Link {
 
 impl Drop for Network {
     fn drop(&mut self) {
+        if let Some(status) = self.remote_status() {
+            self.end_remote(status.token);
+        }
         let _ = self.stop.send(true);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -836,6 +919,7 @@ impl Session {
                     },
                     pet_cinema: local_cinema,
                     latency_probe: true,
+                    remote_desktop: cfg!(any(windows, target_os = "macos")),
                 },
             )
             .await?;
@@ -848,9 +932,11 @@ impl Session {
                     pet_lounge,
                     pet_cinema,
                     latency_probe,
+                    remote_desktop,
                 } if !name.is_empty() && name.len() <= 63 => Ok(PeerHello {
                     name,
                     latency_probe,
+                    remote_desktop: supported && remote_desktop,
                     effects: PetEffects {
                         theater: local_theater && pet_theater,
                         movers: local_movers && pet_movers,
@@ -882,6 +968,7 @@ impl Session {
             name,
             effects,
             latency_probe,
+            remote_desktop,
         } = hello;
         let host = self.settings.role == Role::Server;
         let connected_at = Instant::now();
@@ -905,6 +992,14 @@ impl Session {
         let (media, mut media_out) = queue::channel(6);
         let (screen, mut screen_out) = watch::channel(None);
         let (screen_requested, mut screen_requests) = watch::channel(false);
+        let (remote_commands, mut remote_command_in) = queue::channel(8);
+        let (remote_input, mut remote_input_in) = queue::channel(4);
+        let (remote_screen, mut remote_screen_out) = watch::channel(None);
+        let remote = remote_desktop.then_some(RemoteLink {
+            commands: remote_commands,
+            input: remote_input,
+            screen: remote_screen,
+        });
         let mut devices = self.devices.subscribe();
         {
             let active = self.active.lock().unwrap();
@@ -929,6 +1024,7 @@ impl Session {
                     media,
                     screen,
                     screen_requested,
+                    remote: remote.clone(),
                     policy: ClipPolicy::default(),
                 },
             );
@@ -941,9 +1037,41 @@ impl Session {
             let mut last_move: Option<Instant> = None;
             let mut last_cinema: Option<Instant> = None;
             let mut last_probe: Option<Instant> = None;
+            let mut last_remote_request: Option<Instant> = None;
+            let mut last_remote_id = 0;
             loop {
                 let packet = timeout(DEADLINE, wire::read(&mut reader)).await??;
                 match packet {
+                    Packet::Remote(remote_id, message) => {
+                        if let Some(link) = &remote {
+                            if matches!(message, RemoteMessage::Request) {
+                                if remote_id <= last_remote_id {
+                                    continue;
+                                }
+                                last_remote_id = remote_id;
+                                let now = Instant::now();
+                                if last_remote_request
+                                    .is_some_and(|last| now - last < Duration::from_secs(2))
+                                {
+                                    let _ = link
+                                        .commands
+                                        .try_send(Packet::Remote(remote_id, RemoteMessage::End));
+                                    continue;
+                                }
+                                last_remote_request = Some(now);
+                            }
+                            self.remote.lock().unwrap().receive(
+                                &name,
+                                RemoteToken {
+                                    link: id,
+                                    id: remote_id,
+                                },
+                                host,
+                                link,
+                                message,
+                            );
+                        }
+                    }
                     Packet::LatencyProbe(sequence) if !host && latency_probe => {
                         let now = Instant::now();
                         if last_probe.is_none_or(|last| now - last >= Duration::from_secs(1)) {
@@ -1003,6 +1131,16 @@ impl Session {
             loop {
                 let packet = tokio::select! {
                     biased;
+                    Some(packet) = remote_command_in.recv(), if remote_desktop => packet,
+                    Some(packet) = remote_input_in.recv(), if remote_desktop => {
+                        if let Packet::Remote(remote_id, _) = &packet
+                            && self.remote.lock().unwrap().can_send_input(RemoteToken { link: id, id: *remote_id })
+                        {
+                            packet
+                        } else {
+                            continue;
+                        }
+                    },
                     Ok(()) = screen_requests.changed() => Packet::ScreenRequest(*screen_requests.borrow_and_update()),
                     Ok(()) = lounge_stock.changed(), if announce_lounge => Packet::PetLounge(*lounge_stock.borrow_and_update()),
                     Some((packet, queued)) = effect_in.recv() => {
@@ -1022,6 +1160,10 @@ impl Session {
                     Ok(()) = devices.changed(), if self.settings.role == Role::Server => Packet::Devices(devices.borrow_and_update().clone()),
                     Some(packet) = outgoing.recv() => packet,
                     Some(packet) = media_out.recv() => packet,
+                    Ok(()) = remote_screen_out.changed(), if remote_desktop => match remote_screen_out.borrow_and_update().as_ref() {
+                        Some(packet) => packet.clone(),
+                        None => continue,
+                    },
                     Ok(()) = screen_out.changed() => match screen_out.borrow_and_update().as_ref() {
                         Some(frame) => Packet::Screen(frame.clone()),
                         None => continue,
@@ -1037,6 +1179,7 @@ impl Session {
             links.remove(&name);
             self.update_devices(&links);
         }
+        self.remote.lock().unwrap().disconnected(id);
         drop(links);
         if self.settings.role == Role::Client {
             *self.pet_clock.lock().unwrap() = None;

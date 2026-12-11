@@ -9,12 +9,15 @@ mod file_clip;
 mod identity;
 #[path = "../src/network.rs"]
 mod network;
+#[path = "../src/remote_session.rs"]
+mod remote_session;
 #[path = "../src/transfer.rs"]
 mod transfer;
 #[path = "../src/wire.rs"]
 mod wire;
 use config::{Peer, Role, Settings};
 use network::{ClientLatency, Media, Network};
+use remote_session::RemotePhase;
 use std::{
     fs,
     sync::Arc,
@@ -40,6 +43,7 @@ fn main() -> anyhow::Result<()> {
     let data_port = server.local_addr()?.port();
     drop(server);
     let mut host_settings = Settings {
+        input_sharing: false,
         desktop_pet: true,
         pet_movers: true,
         pet_cinema: true,
@@ -57,6 +61,7 @@ fn main() -> anyhow::Result<()> {
     let connect = |name: &str, id: &identity::Identity, lounge_stock| {
         Network::start(
             Settings {
+                input_sharing: false,
                 desktop_pet: name == "alpha",
                 pet_movers: name == "alpha",
                 pet_lounge: name == "alpha",
@@ -110,6 +115,65 @@ fn main() -> anyhow::Result<()> {
     }
     let beta = connect("beta", &b, 0)?;
     wait(|| alpha.file_targets().contains(&"beta".into()))?;
+    if cfg!(any(windows, target_os = "macos")) {
+        assert!(alpha.request_remote("beta").is_err());
+        for (viewer, sharer, name) in [(&alpha, &hostnet, "host"), (&hostnet, &alpha, "alpha")] {
+            viewer.request_remote(name)?;
+            wait(|| {
+                sharer
+                    .remote_status()
+                    .is_some_and(|status| status.phase == RemotePhase::Incoming)
+            })?;
+            let share = sharer.remote_status().unwrap().token;
+            let view = viewer.remote_status().unwrap().token;
+            assert!(sharer.remote_capture().lock().unwrap().capture().is_none());
+            assert!(
+                viewer
+                    .remote_input(view, vec![wire::RemoteInput::Release])
+                    .is_err()
+            );
+            sharer.respond_remote(share, true)?;
+            let mut jpeg = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+                .encode_image(&image::RgbImage::new(8, 8))?;
+            sharer
+                .remote_capture()
+                .lock()
+                .unwrap()
+                .send_frame(share, jpeg);
+            let decoded = std::cell::Cell::new(false);
+            wait(|| {
+                if let Some(frame) = viewer.remote_frame(view) {
+                    decoded.set(
+                        image::load_from_memory_with_format(&frame, image::ImageFormat::Jpeg)
+                            .is_ok(),
+                    );
+                }
+                decoded.get()
+            })?;
+            viewer.remote_frame_decoded(view);
+            viewer.remote_input(view, vec![wire::RemoteInput::Release])?;
+            let received = std::cell::Cell::new(false);
+            wait(|| {
+                sharer
+                    .remote_capture()
+                    .lock()
+                    .unwrap()
+                    .apply_input(share, |input| {
+                        assert!(matches!(input, wire::RemoteInput::Release));
+                        received.set(true);
+                        Ok(())
+                    });
+                received.get()
+            })?;
+            viewer.end_remote(view);
+            wait(|| sharer.remote_status().is_none())?;
+            assert!(viewer.remote_input(view, vec![]).is_err());
+        }
+        println!(
+            "PASS: bidirectional remote desktop approval, frames, input and termination over paired data links"
+        );
+    }
     wait(|| matches!(alpha.pet_route(), Some((0, 2, _))))?;
     assert!(matches!(hostnet.pet_route(), Some((1, 2, _))));
     assert!(beta.pet_route().is_none());
@@ -234,6 +298,13 @@ fn main() -> anyhow::Result<()> {
                 break;
             }
         }
+        hostnet.request_remote("beta")?;
+        wait(|| beta.remote_status().is_some())?;
+        let pending_remote = hostnet.remote_status().unwrap().token;
+        drop(beta);
+        wait(|| !hostnet.file_targets().iter().any(|name| name == "beta"))?;
+        assert!(hostnet.remote_status().is_none());
+        assert!(hostnet.remote_input(pending_remote, vec![]).is_err());
         drop(alpha);
         wait(|| !hostnet.file_targets().iter().any(|name| name == "alpha"))?;
         assert!(hostnet.client_connection("alpha").is_none());
