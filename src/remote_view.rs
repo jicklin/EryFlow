@@ -3,7 +3,7 @@ use crate::{
     remote_session::{RemoteDesk, RemoteFrame, RemotePhase, RemoteStatus, RemoteToken},
     wire::{
         MAX_REMOTE_DIMENSION, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, MouseButton, RemoteInput,
-        RemoteKey, ScreenPoint,
+        RemoteKey, RemoteResolution, ScreenPoint,
     },
 };
 use eframe::egui::{
@@ -28,11 +28,14 @@ pub struct Viewer {
     modifiers: u8,
     buttons: BTreeSet<MouseButton>,
     last_send: Option<Instant>,
+    resolution_popup_open: bool,
+    resolution_error: Option<String>,
 }
 
 impl Viewer {
     pub fn show(&mut self, ctx: &egui::Context, network: &Network, status: &RemoteStatus) {
-        if self.token != Some(status.token) {
+        let opening = self.token != Some(status.token);
+        if opening {
             let decoder = match Decoder::start(ctx.clone(), network.remote_capture(), status.token)
             {
                 Ok(worker) => worker,
@@ -47,24 +50,26 @@ impl Viewer {
                 ..Default::default()
             };
         }
-        if let Some(color) = self
+        let decoded = self
             .decoder
             .as_ref()
-            .and_then(|decoder| decoder.frame.lock().unwrap().take())
-        {
+            .and_then(|decoder| decoder.frame.lock().unwrap().take());
+        let displayed = decoded.map(|frame| {
+            let Some(color) = frame.color else {
+                return frame.sequence;
+            };
             if let Some(texture) = &mut self.texture {
                 texture.set(color, egui::TextureOptions::LINEAR);
             } else {
                 self.texture =
                     Some(ctx.load_texture("remote-control", color, egui::TextureOptions::LINEAR));
             }
-        }
+            frame.sequence
+        });
 
         let mut events = Vec::new();
-        let view = ViewportBuilder::default()
-            .with_title(format!("EryFlow · 远程桌面 · {}", status.peer))
-            .with_inner_size([980.0, 660.0])
-            .with_min_inner_size([420.0, 280.0]);
+        let mut resolution = status.resolution;
+        let view = viewer_window(&status.peer, opening);
         let end = ctx.show_viewport_immediate(
             ViewportId::from_hash_of(("remote-control-viewer", status.token)),
             view,
@@ -75,6 +80,14 @@ impl Viewer {
                     return true;
                 }
                 let mut end = false;
+                let mut resolution_menu_used = self.resolution_popup_open;
+                let (fullscreen, maximized) = ctx.input(|input| {
+                    let viewport = input.viewport();
+                    (
+                        viewport.fullscreen == Some(true),
+                        viewport.maximized == Some(true),
+                    )
+                });
                 egui::TopBottomPanel::top("remote-control-toolbar").show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(&status.peer);
@@ -90,8 +103,27 @@ impl Viewer {
                             let [width, height] = texture.size();
                             ui.label(format!("{width} × {height}"));
                         }
-                        let fullscreen =
-                            ctx.input(|input| input.viewport().fullscreen == Some(true));
+                        if let Some(resolution) = &mut resolution {
+                            let response = egui::ComboBox::from_id_salt("remote-resolution")
+                                .selected_text(resolution_label(*resolution))
+                                .show_ui(ui, |ui| {
+                                    for option in [
+                                        RemoteResolution::Smooth,
+                                        RemoteResolution::Balanced,
+                                        RemoteResolution::Sharp,
+                                    ] {
+                                        ui.selectable_value(
+                                            resolution,
+                                            option,
+                                            resolution_label(option),
+                                        );
+                                    }
+                                });
+                            self.resolution_popup_open =
+                                egui::ComboBox::is_open(ctx, response.response.id);
+                            resolution_menu_used |=
+                                self.resolution_popup_open || response.response.clicked();
+                        }
                         if ui
                             .button(if fullscreen { "退出全屏" } else { "全屏" })
                             .clicked()
@@ -106,7 +138,17 @@ impl Viewer {
                         }
                         end = ui.button("结束会话").clicked();
                     });
+                    if let Some(error) = &self.resolution_error {
+                        ui.label(format!("无法切换分辨率：{error}"));
+                    }
                 });
+                #[cfg(windows)]
+                if !fullscreen && !maximized && resize_grip(ctx, !resolution_menu_used) {
+                    self.release(&mut events);
+                    resolution_menu_used = true;
+                }
+                #[cfg(not(windows))]
+                let _ = maximized;
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE.fill(Color32::BLACK))
                     .show(ctx, |ui| {
@@ -121,7 +163,11 @@ impl Viewer {
                                 Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
                                 Color32::WHITE,
                             );
-                            self.collect_input(ctx, rect, &mut events);
+                            if resolution_menu_used {
+                                self.release(&mut events);
+                            } else {
+                                self.collect_input(ctx, rect, &mut events);
+                            }
                             let local_cursor_in_frame = ctx.input(|input| {
                                 input
                                     .pointer
@@ -144,7 +190,25 @@ impl Viewer {
         );
         if end {
             network.end_remote(status.token);
-        } else if self.texture.is_some()
+            return;
+        }
+        if let Some(resolution) = resolution.filter(|value| Some(*value) != status.resolution) {
+            self.resolution_error = network
+                .remote_capture()
+                .lock()
+                .unwrap()
+                .set_resolution(status.token, resolution)
+                .err()
+                .map(|error| error.to_string());
+        }
+        if let Some(sequence) = displayed {
+            network
+                .remote_capture()
+                .lock()
+                .unwrap()
+                .frame_displayed(status.token, sequence);
+        }
+        if self.texture.is_some()
             && (!events.is_empty()
                 || self
                     .last_send
@@ -280,10 +344,87 @@ impl Viewer {
     }
 }
 
+fn viewer_window(peer: &str, opening: bool) -> ViewportBuilder {
+    let view = ViewportBuilder::default()
+        .with_title(format!("EryFlow · 远程桌面 · {peer}"))
+        .with_decorations(true)
+        .with_resizable(true)
+        .with_maximize_button(true)
+        .with_min_inner_size([300.0, 180.0]);
+    if opening {
+        view.with_inner_size([980.0, 660.0])
+    } else {
+        view
+    }
+}
+
+#[cfg(windows)]
+fn resize_grip(ctx: &egui::Context, enabled: bool) -> bool {
+    egui::TopBottomPanel::bottom("remote-resize-grip")
+        .exact_height(14.0)
+        .frame(egui::Frame::NONE.fill(Color32::from_gray(24)))
+        .show(ctx, |ui| {
+            let panel = ui.max_rect();
+            let rect = Rect::from_min_max(pos2(panel.right() - 24.0, panel.top()), panel.max);
+            let response = ui
+                .interact(rect, ui.id().with("grip"), egui::Sense::drag())
+                .on_hover_cursor(egui::CursorIcon::ResizeNwSe)
+                .on_hover_text("拖动调整窗口大小");
+            let stroke = ui.visuals().widgets.style(&response).fg_stroke;
+            let corner = rect.max - vec2(4.0, 3.0);
+            for offset in [3.0, 6.0, 9.0] {
+                ui.painter().line_segment(
+                    [corner - vec2(offset, 0.0), corner - vec2(0.0, offset)],
+                    stroke,
+                );
+            }
+            let pressed = enabled
+                && response.is_pointer_button_down_on()
+                && ctx.input(|input| input.pointer.primary_pressed());
+            if pressed {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(
+                    egui::viewport::ResizeDirection::SouthEast,
+                ));
+            }
+            pressed
+        })
+        .inner
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    #[test]
+    fn viewer_sets_an_initial_size_and_then_leaves_sizing_to_the_window_manager() {
+        let mut initial = viewer_window("peer", true);
+        assert_eq!(initial.inner_size, Some(vec2(980.0, 660.0)));
+        assert_eq!(initial.resizable, Some(true));
+        let redraw = viewer_window("peer", false);
+        assert_eq!(redraw.inner_size, None);
+        let (commands, recreated) = initial.patch(redraw);
+        assert!(commands.is_empty());
+        assert!(!recreated);
+    }
+}
+
+fn resolution_label(resolution: RemoteResolution) -> &'static str {
+    match resolution {
+        RemoteResolution::Smooth => "流畅 · 720p",
+        RemoteResolution::Balanced => "均衡 · 900p",
+        RemoteResolution::Sharp => "清晰 · 1080p",
+    }
+}
+
 struct Decoder {
-    frame: Arc<Mutex<Option<egui::ColorImage>>>,
+    frame: Arc<Mutex<Option<DecodedFrame>>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+}
+
+struct DecodedFrame {
+    color: Option<egui::ColorImage>,
+    sequence: Option<u64>,
 }
 
 impl Decoder {
@@ -307,27 +448,33 @@ impl Decoder {
                     while !stop.load(Ordering::Acquire) {
                         let pending = desk.lock().unwrap().frame(token);
                         if let Some(frame) = pending {
-                            if previous
+                            let color = if previous
                                 .as_ref()
                                 .is_some_and(|previous| previous.as_ref() == frame.as_ref())
                             {
-                                desk.lock().unwrap().frame_decoded(token);
-                                continue;
-                            }
-                            if let Ok(decoded) = crate::clipboard::decode(
+                                None
+                            } else if let Ok(decoded) = crate::clipboard::decode(
                                 frame.as_ref(),
                                 image::ImageFormat::Jpeg,
                                 MAX_REMOTE_DIMENSION,
                             ) {
-                                let color = egui::ColorImage::from_rgba_unmultiplied(
+                                Some(egui::ColorImage::from_rgba_unmultiplied(
                                     [decoded.width() as usize, decoded.height() as usize],
                                     &decoded,
-                                );
-                                *output.lock().unwrap() = Some(color);
-                                desk.lock().unwrap().frame_decoded(token);
-                                previous = Some(frame);
-                                ctx.request_repaint_of(ViewportId::ROOT);
+                                ))
+                            } else {
+                                continue;
+                            };
+                            let mut output = output.lock().unwrap();
+                            if color.is_some() || output.is_none() {
+                                *output = Some(DecodedFrame {
+                                    color,
+                                    sequence: frame.sequence,
+                                });
                             }
+                            previous = Some(frame);
+                            drop(output);
+                            ctx.request_repaint_of(ViewportId::ROOT);
                         } else {
                             thread::park();
                         }

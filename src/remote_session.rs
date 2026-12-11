@@ -1,4 +1,6 @@
-use crate::wire::{self, ClearFrame, Packet, RemoteInput, RemoteMessage, ScreenPoint};
+use crate::wire::{
+    self, ClearFrame, Packet, RemoteInput, RemoteMessage, RemoteResolution, ScreenPoint,
+};
 use anyhow::{Result, ensure};
 use std::{
     sync::{
@@ -34,6 +36,7 @@ pub struct RemoteStatus {
     pub phase: RemotePhase,
     pub clear: bool,
     pub cursor: Option<ScreenPoint>,
+    pub resolution: Option<RemoteResolution>,
 }
 
 #[derive(Clone)]
@@ -42,14 +45,20 @@ pub(super) struct RemoteLink {
     pub input: mpsc::Sender<Packet>,
     pub screen: watch::Sender<Option<Packet>>,
     pub clear: bool,
+    pub frame_ack: bool,
+    pub resolution: bool,
+    pub ack: watch::Sender<Option<Packet>>,
     pub cursor: watch::Sender<Option<Packet>>,
 }
 
-pub struct RemoteFrame(pub Arc<ClearFrame>);
+pub struct RemoteFrame {
+    pub image: Arc<ClearFrame>,
+    pub sequence: Option<u64>,
+}
 
 impl AsRef<[u8]> for RemoteFrame {
     fn as_ref(&self) -> &[u8] {
-        &self.0.jpeg
+        &self.image.jpeg
     }
 }
 
@@ -63,6 +72,8 @@ struct Session {
     inputs: Vec<RemoteInput>,
     input_worker: Option<Thread>,
     decoder: Option<Thread>,
+    next_frame: u64,
+    awaiting_ack: Option<u64>,
 }
 
 #[derive(Default)]
@@ -81,6 +92,7 @@ impl RemoteDesk {
             phase: status.phase,
             clear: status.clear,
             cursor: status.cursor,
+            resolution: status.resolution,
         })
     }
 
@@ -110,6 +122,7 @@ impl RemoteDesk {
                 phase,
                 clear: link.clear,
                 cursor: None,
+                resolution: link.resolution.then(RemoteResolution::default),
             },
             link: link.clone(),
             deadline: Instant::now() + APPROVAL_TIME,
@@ -119,6 +132,8 @@ impl RemoteDesk {
             inputs: Vec::new(),
             input_worker: None,
             decoder: None,
+            next_frame: 1,
+            awaiting_ack: None,
         });
     }
 
@@ -175,6 +190,7 @@ impl RemoteDesk {
             let session = self.current.take().unwrap();
             session.link.screen.send_replace(None);
             session.link.cursor.send_replace(None);
+            session.link.ack.send_replace(None);
             if let Some(worker) = session.input_worker {
                 worker.unpark();
             }
@@ -249,15 +265,38 @@ impl RemoteDesk {
                     && frame.len() <= wire::MAX_SCREEN
                     && frame.starts_with(b"\xff\xd8") =>
             {
-                session.queue_frame(Arc::new(ClearFrame { jpeg: frame }));
+                session.queue_frame(Arc::new(ClearFrame { jpeg: frame }), None);
             }
             RemoteMessage::ClearFrame(frame)
                 if session.status.phase == RemotePhase::Viewing
                     && session.link.clear
+                    && !session.link.frame_ack
                     && frame.jpeg.len() <= wire::MAX_REMOTE_JPEG
                     && frame.jpeg.starts_with(b"\xff\xd8") =>
             {
-                session.queue_frame(frame);
+                session.queue_frame(frame, None);
+            }
+            RemoteMessage::PacedFrame(sequence, frame)
+                if session.status.phase == RemotePhase::Viewing
+                    && session.link.frame_ack
+                    && sequence == session.next_frame
+                    && frame.jpeg.len() <= wire::MAX_REMOTE_JPEG
+                    && frame.jpeg.starts_with(b"\xff\xd8") =>
+            {
+                session.next_frame += 1;
+                session.queue_frame(frame, Some(sequence));
+            }
+            RemoteMessage::FrameAck(sequence)
+                if session.status.phase == RemotePhase::Sharing
+                    && session.link.frame_ack
+                    && session.awaiting_ack == Some(sequence) =>
+            {
+                session.awaiting_ack = None;
+            }
+            RemoteMessage::SetResolution(resolution)
+                if session.status.phase == RemotePhase::Sharing && session.link.resolution =>
+            {
+                session.status.resolution = Some(resolution);
             }
             RemoteMessage::Cursor(cursor)
                 if session.status.phase == RemotePhase::Viewing && session.link.clear =>
@@ -309,12 +348,19 @@ impl RemoteDesk {
         }
     }
 
-    pub fn frame_decoded(&mut self, token: RemoteToken) {
+    pub fn frame_displayed(&mut self, token: RemoteToken, sequence: Option<u64>) {
+        self.expire();
         if let Some(session) = self.current.as_mut().filter(|session| {
             session.status.token == token && session.status.phase == RemotePhase::Viewing
         }) {
             session.has_frame = true;
             session.deadline = Instant::now() + FRAME_TIMEOUT;
+            if let Some(sequence) = sequence {
+                session.link.ack.send_replace(Some(Packet::Remote(
+                    token.id,
+                    RemoteMessage::FrameAck(sequence),
+                )));
+            }
         }
     }
 
@@ -334,9 +380,58 @@ impl RemoteDesk {
         self.publish_frame(token, RemoteMessage::ClearFrame(frame));
     }
 
+    pub fn ready_for_frame(&mut self, token: RemoteToken) -> bool {
+        self.capture() == Some(token) && self.current.as_ref().unwrap().awaiting_ack.is_none()
+    }
+
+    pub fn capture_resolution(&mut self, token: RemoteToken) -> Option<RemoteResolution> {
+        self.ready_for_frame(token).then(|| {
+            self.current
+                .as_ref()
+                .unwrap()
+                .status
+                .resolution
+                .unwrap_or_default()
+        })
+    }
+
+    pub fn set_resolution(
+        &mut self,
+        token: RemoteToken,
+        resolution: RemoteResolution,
+    ) -> Result<()> {
+        self.expire();
+        let session = self
+            .current
+            .as_mut()
+            .filter(|session| {
+                session.status.token == token
+                    && session.status.phase == RemotePhase::Viewing
+                    && session.link.resolution
+            })
+            .ok_or_else(|| anyhow::anyhow!("当前会话无法切换分辨率"))?;
+        if session.status.resolution != Some(resolution) {
+            session.link.commands.try_send(Packet::Remote(
+                token.id,
+                RemoteMessage::SetResolution(resolution),
+            ))?;
+            session.status.resolution = Some(resolution);
+        }
+        Ok(())
+    }
+
     fn publish_frame(&mut self, token: RemoteToken, frame: RemoteMessage) {
-        if self.capture() == Some(token) {
+        if self.ready_for_frame(token) {
             let session = self.current.as_mut().unwrap();
+            let frame = match frame {
+                RemoteMessage::ClearFrame(frame) if session.link.frame_ack => {
+                    let sequence = session.next_frame;
+                    session.next_frame += 1;
+                    session.awaiting_ack = Some(sequence);
+                    RemoteMessage::PacedFrame(sequence, frame)
+                }
+                frame => frame,
+            };
             session
                 .link
                 .screen
@@ -415,8 +510,8 @@ impl RemoteDesk {
 }
 
 impl Session {
-    fn queue_frame(&mut self, frame: Arc<ClearFrame>) {
-        self.frame = Some(RemoteFrame(frame));
+    fn queue_frame(&mut self, image: Arc<ClearFrame>, sequence: Option<u64>) {
+        self.frame = Some(RemoteFrame { image, sequence });
         if let Some(decoder) = &self.decoder {
             decoder.unpark();
         }
@@ -437,6 +532,9 @@ mod tests {
             input,
             screen,
             clear: false,
+            frame_ack: false,
+            resolution: false,
+            ack: watch::channel(None).0,
             cursor: watch::channel(None).0,
         };
         let mut desk = RemoteDesk::default();
@@ -515,6 +613,9 @@ mod tests {
             input,
             screen: watch::channel(None).0,
             clear: false,
+            frame_ack: false,
+            resolution: false,
+            ack: watch::channel(None).0,
             cursor: watch::channel(None).0,
         };
         let mut desk = RemoteDesk::default();
@@ -542,7 +643,7 @@ mod tests {
             RemoteMessage::Frame(vec![255, 216]),
         );
         assert!(desk.frame(token).is_some());
-        desk.frame_decoded(token);
+        desk.frame_displayed(token, None);
         desk.send_input(token, vec![RemoteInput::Release])?;
         assert!(matches!(
             input_in.try_recv()?,

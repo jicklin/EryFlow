@@ -148,6 +148,8 @@ struct PeerHello {
     latency_probe: bool,
     remote_desktop: bool,
     remote_clear: bool,
+    remote_frame_ack: bool,
+    remote_resolution: bool,
 }
 
 pub struct ClientConnection {
@@ -914,6 +916,8 @@ impl Session {
                     latency_probe: true,
                     remote_desktop: cfg!(any(windows, target_os = "macos")),
                     remote_clear: supported,
+                    remote_frame_ack: supported,
+                    remote_resolution: supported,
                 },
             )
             .await?;
@@ -928,11 +932,18 @@ impl Session {
                     latency_probe,
                     remote_desktop,
                     remote_clear,
+                    remote_frame_ack,
+                    remote_resolution,
                 } if !name.is_empty() && name.len() <= 63 => Ok(PeerHello {
                     name,
                     latency_probe,
                     remote_desktop: supported && remote_desktop,
                     remote_clear: supported && remote_clear,
+                    remote_frame_ack: supported && remote_clear && remote_frame_ack,
+                    remote_resolution: supported
+                        && remote_clear
+                        && remote_frame_ack
+                        && remote_resolution,
                     effects: PetEffects {
                         theater: local_theater && pet_theater,
                         movers: local_movers && pet_movers,
@@ -966,6 +977,8 @@ impl Session {
             latency_probe,
             remote_desktop,
             remote_clear,
+            remote_frame_ack,
+            remote_resolution,
         } = hello;
         let host = self.settings.role == Role::Server;
         let connected_at = Instant::now();
@@ -992,12 +1005,16 @@ impl Session {
         let (remote_commands, mut remote_command_in) = queue::channel(8);
         let (remote_input, mut remote_input_in) = queue::channel(4);
         let (remote_screen, mut remote_screen_out) = watch::channel(None);
+        let (remote_ack, mut remote_ack_out) = watch::channel(None);
         let (remote_cursor, mut remote_cursor_out) = watch::channel(None);
         let remote = remote_desktop.then_some(RemoteLink {
             commands: remote_commands,
             input: remote_input,
             screen: remote_screen,
             clear: remote_clear,
+            frame_ack: remote_frame_ack,
+            resolution: remote_resolution,
+            ack: remote_ack,
             cursor: remote_cursor,
         });
         let mut devices = self.devices.subscribe();
@@ -1140,6 +1157,10 @@ impl Session {
                         } else {
                             continue;
                         }
+                    },
+                    Ok(()) = remote_ack_out.changed(), if remote_frame_ack => match remote_ack_out.borrow_and_update().as_ref() {
+                        Some(packet) => packet.clone(),
+                        None => continue,
                     },
                     Ok(()) = screen_requests.changed() => Packet::ScreenRequest(*screen_requests.borrow_and_update()),
                     Ok(()) = lounge_stock.changed(), if announce_lounge => Packet::PetLounge(*lounge_stock.borrow_and_update()),

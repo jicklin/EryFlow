@@ -145,24 +145,40 @@ fn main() -> anyhow::Result<()> {
                 .unwrap()
                 .send_clear_frame(share, Arc::new(wire::ClearFrame { jpeg }));
             sharing.lock().unwrap().send_cursor(share, Some([123, 456]));
-            let decoded = std::cell::Cell::new(false);
+            let decoded = std::cell::Cell::new(None);
             wait(|| {
                 if let Some(frame) = viewing.lock().unwrap().frame(view) {
-                    decoded.set(
-                        image::load_from_memory_with_format(
-                            frame.as_ref(),
-                            image::ImageFormat::Jpeg,
-                        )
-                        .is_ok(),
-                    );
+                    let image = image::load_from_memory_with_format(
+                        frame.as_ref(),
+                        image::ImageFormat::Jpeg,
+                    )
+                    .unwrap();
+                    assert_eq!((image.width(), image.height()), (8, 8));
+                    decoded.set(frame.sequence);
                 }
-                decoded.get()
+                decoded.get().is_some()
             })?;
-            viewing.lock().unwrap().frame_decoded(view);
+            assert!(!sharing.lock().unwrap().ready_for_frame(share));
+            sharing.lock().unwrap().send_clear_frame(
+                share,
+                Arc::new(wire::ClearFrame {
+                    jpeg: vec![0xff, 0xd8],
+                }),
+            );
             wait(|| {
                 viewer
                     .remote_status()
                     .is_some_and(|status| status.cursor == Some([123, 456]))
+            })?;
+            assert!(viewing.lock().unwrap().frame(view).is_none());
+            viewing
+                .lock()
+                .unwrap()
+                .set_resolution(view, wire::RemoteResolution::Sharp)?;
+            viewing.lock().unwrap().frame_displayed(view, decoded.get());
+            wait(|| {
+                sharing.lock().unwrap().capture_resolution(share)
+                    == Some(wire::RemoteResolution::Sharp)
             })?;
             sharing.lock().unwrap().send_cursor(share, None);
             wait(|| {
@@ -189,7 +205,7 @@ fn main() -> anyhow::Result<()> {
             assert!(viewer.remote_input(view, vec![]).is_err());
         }
         println!(
-            "PASS: bidirectional remote desktop approval, clear frames, separate cursor, input and termination"
+            "PASS: bidirectional remote desktop approval, frame pacing, resolution switching, cursor, input and termination"
         );
     }
     wait(|| matches!(alpha.pet_route(), Some((0, 2, _))))?;

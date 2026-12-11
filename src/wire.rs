@@ -66,6 +66,10 @@ pub enum Packet {
         remote_desktop: bool,
         #[serde(default)]
         remote_clear: bool,
+        #[serde(default)]
+        remote_frame_ack: bool,
+        #[serde(default)]
+        remote_resolution: bool,
     },
     Policy(ClipPolicy),
     Clipboard {
@@ -110,6 +114,17 @@ pub enum RemoteMessage {
     Input(Vec<RemoteInput>),
     ClearFrame(Arc<ClearFrame>),
     Cursor(Option<ScreenPoint>),
+    PacedFrame(u64, Arc<ClearFrame>),
+    FrameAck(u64),
+    SetResolution(RemoteResolution),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RemoteResolution {
+    Smooth,
+    #[default]
+    Balanced,
+    Sharp,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -349,6 +364,8 @@ mod tests {
                 latency_probe: true,
                 remote_desktop: true,
                 remote_clear: true,
+                remote_frame_ack: true,
+                remote_resolution: true,
             },
         )
         .await?;
@@ -383,6 +400,8 @@ mod tests {
                 latency_probe: true,
                 remote_desktop: true,
                 remote_clear: true,
+                remote_frame_ack: true,
+                remote_resolution: true,
                 ..
             }
         ));

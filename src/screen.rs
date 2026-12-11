@@ -2,7 +2,7 @@ use crate::{
     network::MediaSender,
     remote_input::InputState,
     remote_session::{RemoteDesk, RemoteToken},
-    wire::{ClearFrame, MAX_REMOTE_DIMENSION, MAX_REMOTE_JPEG, MAX_SCREEN, Packet, ScreenPoint},
+    wire::{ClearFrame, MAX_SCREEN, Packet, RemoteResolution, ScreenPoint},
 };
 use image::{RgbaImage, imageops::FilterType};
 use std::{
@@ -178,14 +178,20 @@ fn stream_remote(
 ) -> anyhow::Result<()> {
     let period = Duration::from_millis(if clear { 33 } else { 55 });
     let refresh = Duration::from_secs(2);
-    let mut cached: Option<(RgbaImage, Arc<ClearFrame>)> = None;
+    let mut cached: Option<(RemoteResolution, RgbaImage, Arc<ClearFrame>)> = None;
     let mut last_sent = Instant::now();
     while !stop.load(Ordering::Acquire) && desk.lock().unwrap().capture() == Some(token) {
         let start = Instant::now();
-        anyhow::ensure!(monitor_bounds(monitor)? == bounds, "显示器位置或大小已更改");
         if clear {
+            let resolution = desk.lock().unwrap().capture_resolution(token);
+            let Some(resolution) = resolution else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            anyhow::ensure!(monitor_bounds(monitor)? == bounds, "显示器位置或大小已更改");
             let image = monitor.capture_image()?;
-            if let Some((previous, frame)) = &cached
+            if let Some((previous_resolution, previous, frame)) = &cached
+                && resolution == *previous_resolution
                 && &image == previous
             {
                 if last_sent.elapsed() >= refresh {
@@ -193,13 +199,14 @@ fn stream_remote(
                     last_sent = Instant::now();
                 }
             } else {
-                let jpeg = clear_jpeg(&image)?;
+                let jpeg = clear_jpeg(&image, resolution)?;
                 let frame = Arc::new(ClearFrame { jpeg });
                 desk.lock().unwrap().send_clear_frame(token, frame.clone());
-                cached = Some((image, frame));
+                cached = Some((resolution, image, frame));
                 last_sent = Instant::now();
             }
         } else {
+            anyhow::ensure!(monitor_bounds(monitor)? == bounds, "显示器位置或大小已更改");
             let frame = jpeg_at(monitor.capture_image()?, screen_point(bounds))?;
             anyhow::ensure!(frame.len() <= MAX_SCREEN, "画面超过大小限制");
             desk.lock().unwrap().send_frame(token, frame);
@@ -250,33 +257,48 @@ fn jpeg_at(picture: RgbaImage, cursor: Option<ScreenPoint>) -> anyhow::Result<Ve
     Ok(bytes)
 }
 
-fn clear_jpeg(picture: &RgbaImage) -> anyhow::Result<Vec<u8>> {
-    let (width, height) = picture.dimensions();
-    let (max_width, max_height) = if width >= height {
-        (MAX_REMOTE_DIMENSION, 2160)
-    } else {
-        (2160, MAX_REMOTE_DIMENSION)
-    };
-    let scale =
-        (f64::from(max_width) / f64::from(width)).min(f64::from(max_height) / f64::from(height));
-    let resized;
-    let picture = if scale < 1.0 {
-        resized = image::imageops::resize(
-            picture,
-            ((f64::from(width) * scale).round() as u32).max(1),
-            ((f64::from(height) * scale).round() as u32).max(1),
-            FilterType::Triangle,
-        );
-        &resized
-    } else {
-        picture
+fn clear_jpeg(picture: &RgbaImage, resolution: RemoteResolution) -> anyhow::Result<Vec<u8>> {
+    let (budget, candidates) = match resolution {
+        RemoteResolution::Smooth => (256 * 1024, &[(1280, 720, 70), (800, 450, 60)][..]),
+        RemoteResolution::Balanced => (
+            384 * 1024,
+            &[(1600, 900, 78), (1280, 720, 70), (800, 450, 60)][..],
+        ),
+        RemoteResolution::Sharp => (
+            512 * 1024,
+            &[
+                (1920, 1080, 82),
+                (1600, 900, 78),
+                (1280, 720, 70),
+                (800, 450, 60),
+            ][..],
+        ),
     };
     let mut bytes = Vec::new();
-    for quality in [90, 78, 62, 45] {
+    for &(long, short, quality) in candidates {
+        let (width, height) = picture.dimensions();
+        let (max_width, max_height) = if width >= height {
+            (long, short)
+        } else {
+            (short, long)
+        };
+        let scale = (f64::from(max_width) / f64::from(width))
+            .min(f64::from(max_height) / f64::from(height));
+        let resized;
+        let source = if scale < 1.0 {
+            resized = image::imageops::thumbnail(
+                picture,
+                ((f64::from(width) * scale).round() as u32).max(1),
+                ((f64::from(height) * scale).round() as u32).max(1),
+            );
+            &resized
+        } else {
+            picture
+        };
         bytes.clear();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
-            .encode_image(picture)?;
-        if bytes.len() <= MAX_REMOTE_JPEG {
+            .encode_image(source)?;
+        if bytes.len() <= budget {
             return Ok(bytes);
         }
     }
@@ -365,13 +387,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clear_jpeg_keeps_native_1440p_and_downscales_only_above_the_cap() -> anyhow::Result<()> {
-        for (source, expected) in [((2560, 1440), (2560, 1440)), ((4000, 2250), (3840, 2160))] {
+    fn clear_jpeg_preserves_small_displays_and_caps_large_frames() -> anyhow::Result<()> {
+        for (resolution, source, expected) in [
+            (RemoteResolution::Sharp, (1280, 720), (1280, 720)),
+            (RemoteResolution::Smooth, (1920, 1080), (1280, 720)),
+            (RemoteResolution::Balanced, (3840, 2160), (1600, 900)),
+            (RemoteResolution::Balanced, (1440, 2560), (900, 1600)),
+            (RemoteResolution::Sharp, (2560, 1440), (1920, 1080)),
+        ] {
             let picture =
                 RgbaImage::from_pixel(source.0, source.1, image::Rgba([96, 128, 160, 255]));
-            let encoded = clear_jpeg(&picture)?;
-            let decoded =
-                crate::clipboard::decode(&encoded, image::ImageFormat::Jpeg, MAX_REMOTE_DIMENSION)?;
+            let encoded = clear_jpeg(&picture, resolution)?;
+            let decoded = crate::clipboard::decode(
+                &encoded,
+                image::ImageFormat::Jpeg,
+                crate::wire::MAX_REMOTE_DIMENSION,
+            )?;
             assert_eq!(decoded.dimensions(), expected);
         }
         Ok(())
