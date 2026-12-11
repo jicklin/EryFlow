@@ -1622,6 +1622,7 @@ impl App {
                             network.remote_capture(),
                             status.token,
                             display_id,
+                            status.clear,
                         )
                     })();
                     match result {
@@ -1643,7 +1644,13 @@ impl App {
             },
             RemotePhase::Requested => {}
         }
-        ctx.request_repaint_after(Duration::from_millis(30));
+        ctx.request_repaint_after(Duration::from_millis(
+            if status.phase == RemotePhase::Viewing {
+                16
+            } else {
+                80
+            },
+        ));
     }
 
     fn fullscreen(&mut self, ctx: &Gui) {

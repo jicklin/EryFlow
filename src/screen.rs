@@ -2,14 +2,15 @@ use crate::{
     network::MediaSender,
     remote_input::InputState,
     remote_session::{RemoteDesk, RemoteToken},
-    wire::{MAX_SCREEN, Packet},
+    wire::{ClearFrame, MAX_REMOTE_DIMENSION, MAX_REMOTE_JPEG, MAX_SCREEN, Packet, ScreenPoint},
 };
+use image::{RgbaImage, imageops::FilterType};
 use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::watch;
 
@@ -82,6 +83,7 @@ impl ScreenCapture {
         desk: Arc<Mutex<RemoteDesk>>,
         token: RemoteToken,
         display_id: u32,
+        clear: bool,
     ) -> anyhow::Result<Self> {
         use anyhow::Context;
         let stop = Arc::new(AtomicBool::new(false));
@@ -110,34 +112,51 @@ impl ScreenCapture {
                             return;
                         }
                     };
-                    let mut input = InputState::default();
-                    while !stop.load(Ordering::Acquire) {
-                        let start = std::time::Instant::now();
-                        if desk.lock().unwrap().capture() != Some(token) {
-                            break;
-                        }
-                        let frame = (|| {
-                            let current = monitor_bounds(&monitor)?;
-                            anyhow::ensure!(current == initial_bounds, "显示器位置或大小已更改");
-                            let frame = jpeg(&monitor)?;
-                            anyhow::ensure!(frame.len() <= MAX_SCREEN, "画面超过大小限制");
-                            Ok::<_, anyhow::Error>(frame)
-                        })();
-                        {
-                            let mut desk = desk.lock().unwrap();
-                            match frame {
-                                Ok(frame) => desk.send_frame(token, frame),
-                                Err(error) => {
-                                    desk.end(token, &format!("屏幕采集失败：{error:#}"), true);
-                                    break;
+                    let input_worker = std::thread::Builder::new()
+                        .name("remote-desktop-input".into())
+                        .spawn({
+                            let desk = desk.clone();
+                            let stop = stop.clone();
+                            move || {
+                                let mut input = InputState::default();
+                                desk.lock()
+                                    .unwrap()
+                                    .register_input_worker(token, std::thread::current());
+                                while !stop.load(Ordering::Acquire) {
+                                    let mut desk = desk.lock().unwrap();
+                                    if !desk.apply_input(token, |event| {
+                                        input.apply(event, initial_bounds)
+                                    }) {
+                                        break;
+                                    }
+                                    if clear {
+                                        desk.send_cursor(token, screen_point(initial_bounds));
+                                    }
+                                    drop(desk);
+                                    std::thread::park_timeout(Duration::from_millis(16));
                                 }
                             }
-                            desk.apply_input(token, |event| input.apply(event, initial_bounds));
+                        });
+                    let input_worker = match input_worker {
+                        Ok(worker) => worker,
+                        Err(error) => {
+                            desk.lock().unwrap().end(
+                                token,
+                                &format!("无法启动键鼠处理：{error}"),
+                                true,
+                            );
+                            return;
                         }
-                        std::thread::sleep(
-                            Duration::from_millis(55).saturating_sub(start.elapsed()),
-                        );
+                    };
+                    let result =
+                        stream_remote(&monitor, initial_bounds, &desk, token, &stop, clear);
+                    if let Err(error) = result {
+                        desk.lock()
+                            .unwrap()
+                            .end(token, &format!("屏幕采集失败：{error:#}"), true);
                     }
+                    input_worker.thread().unpark();
+                    let _ = input_worker.join();
                 }
             })?;
         Ok(Self {
@@ -147,7 +166,50 @@ impl ScreenCapture {
     }
 }
 
-fn monitor_bounds(monitor: &xcap::Monitor) -> xcap::XCapResult<(i32, i32, u32, u32)> {
+type Bounds = (i32, i32, u32, u32);
+
+fn stream_remote(
+    monitor: &xcap::Monitor,
+    bounds: Bounds,
+    desk: &Mutex<RemoteDesk>,
+    token: RemoteToken,
+    stop: &AtomicBool,
+    clear: bool,
+) -> anyhow::Result<()> {
+    let period = Duration::from_millis(if clear { 33 } else { 55 });
+    let refresh = Duration::from_secs(2);
+    let mut cached: Option<(RgbaImage, Arc<ClearFrame>)> = None;
+    let mut last_sent = Instant::now();
+    while !stop.load(Ordering::Acquire) && desk.lock().unwrap().capture() == Some(token) {
+        let start = Instant::now();
+        anyhow::ensure!(monitor_bounds(monitor)? == bounds, "显示器位置或大小已更改");
+        if clear {
+            let image = monitor.capture_image()?;
+            if let Some((previous, frame)) = &cached
+                && &image == previous
+            {
+                if last_sent.elapsed() >= refresh {
+                    desk.lock().unwrap().send_clear_frame(token, frame.clone());
+                    last_sent = Instant::now();
+                }
+            } else {
+                let jpeg = clear_jpeg(&image)?;
+                let frame = Arc::new(ClearFrame { jpeg });
+                desk.lock().unwrap().send_clear_frame(token, frame.clone());
+                cached = Some((image, frame));
+                last_sent = Instant::now();
+            }
+        } else {
+            let frame = jpeg_at(monitor.capture_image()?, screen_point(bounds))?;
+            anyhow::ensure!(frame.len() <= MAX_SCREEN, "画面超过大小限制");
+            desk.lock().unwrap().send_frame(token, frame);
+        }
+        std::thread::sleep(period.saturating_sub(start.elapsed()));
+    }
+    Ok(())
+}
+
+fn monitor_bounds(monitor: &xcap::Monitor) -> xcap::XCapResult<Bounds> {
     Ok((
         monitor.x()?,
         monitor.y()?,
@@ -165,32 +227,74 @@ impl Drop for ScreenCapture {
 }
 
 fn jpeg(monitor: &xcap::Monitor) -> anyhow::Result<Vec<u8>> {
-    let picture = image::DynamicImage::ImageRgba8(monitor.capture_image()?);
-    let picture = if picture.width() > 1920 || picture.height() > 1200 {
-        picture.resize(1920, 1200, image::imageops::FilterType::Triangle)
+    jpeg_at(
+        monitor.capture_image()?,
+        monitor_bounds(monitor).ok().and_then(screen_point),
+    )
+}
+
+fn jpeg_at(picture: RgbaImage, cursor: Option<ScreenPoint>) -> anyhow::Result<Vec<u8>> {
+    let picture = image::DynamicImage::ImageRgba8(picture);
+    let mut picture = if picture.width() > 1920 || picture.height() > 1200 {
+        picture.resize(1920, 1200, FilterType::Triangle).into_rgb8()
     } else {
-        picture
+        picture.into_rgb8()
     };
-    let mut picture = picture.into_rgb8();
-    if let Ok((width, height)) = monitor
-        .width()
-        .and_then(|width| monitor.height().map(|height| (width, height)))
-        && let Ok((left, top)) = monitor
-            .x()
-            .and_then(|left| monitor.y().map(|top| (left, top)))
-        && let Some((x, y)) = pointer()
-    {
-        let x = x - f64::from(left);
-        let y = y - f64::from(top);
-        if x >= 0.0 && x < f64::from(width) && y >= 0.0 && y < f64::from(height) {
-            let x = (x * f64::from(picture.width()) / f64::from(width)) as i32;
-            let y = (y * f64::from(picture.height()) / f64::from(height)) as i32;
-            pointer_shape(&mut picture, x, y);
-        }
+    if let Some([x, y]) = cursor {
+        let scale = |axis, pixels| ((u32::from(axis) * (pixels - 1)) / u32::from(u16::MAX)) as i32;
+        let (x, y) = (scale(x, picture.width()), scale(y, picture.height()));
+        pointer_shape(&mut picture, x, y);
     }
     let mut bytes = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 78).encode_image(&picture)?;
     Ok(bytes)
+}
+
+fn clear_jpeg(picture: &RgbaImage) -> anyhow::Result<Vec<u8>> {
+    let (width, height) = picture.dimensions();
+    let (max_width, max_height) = if width >= height {
+        (MAX_REMOTE_DIMENSION, 2160)
+    } else {
+        (2160, MAX_REMOTE_DIMENSION)
+    };
+    let scale =
+        (f64::from(max_width) / f64::from(width)).min(f64::from(max_height) / f64::from(height));
+    let resized;
+    let picture = if scale < 1.0 {
+        resized = image::imageops::resize(
+            picture,
+            ((f64::from(width) * scale).round() as u32).max(1),
+            ((f64::from(height) * scale).round() as u32).max(1),
+            FilterType::Triangle,
+        );
+        &resized
+    } else {
+        picture
+    };
+    let mut bytes = Vec::new();
+    for quality in [90, 78, 62, 45] {
+        bytes.clear();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
+            .encode_image(picture)?;
+        if bytes.len() <= MAX_REMOTE_JPEG {
+            return Ok(bytes);
+        }
+    }
+    anyhow::bail!("画面超过大小限制")
+}
+
+fn screen_point((left, top, width, height): Bounds) -> Option<ScreenPoint> {
+    let (x, y) = pointer()?;
+    let normalize = |offset: f64, extent: u32| {
+        (offset >= 0.0 && offset < f64::from(extent)).then(|| {
+            let ratio = (offset / f64::from(extent.saturating_sub(1).max(1))).min(1.0);
+            (ratio * f64::from(u16::MAX)).round() as u16
+        })
+    };
+    Some([
+        normalize(x - f64::from(left), width)?,
+        normalize(y - f64::from(top), height)?,
+    ])
 }
 
 fn pointer_shape(picture: &mut image::RgbImage, left: i32, top: i32) {
@@ -254,4 +358,22 @@ fn pointer() -> Option<(f64, f64)> {
 #[cfg(not(any(windows, target_os = "macos")))]
 fn pointer() -> Option<(f64, f64)> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_jpeg_keeps_native_1440p_and_downscales_only_above_the_cap() -> anyhow::Result<()> {
+        for (source, expected) in [((2560, 1440), (2560, 1440)), ((4000, 2250), (3840, 2160))] {
+            let picture =
+                RgbaImage::from_pixel(source.0, source.1, image::Rgba([96, 128, 160, 255]));
+            let encoded = clear_jpeg(&picture)?;
+            let decoded =
+                crate::clipboard::decode(&encoded, image::ImageFormat::Jpeg, MAX_REMOTE_DIMENSION)?;
+            assert_eq!(decoded.dimensions(), expected);
+        }
+        Ok(())
+    }
 }

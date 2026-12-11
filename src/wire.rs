@@ -6,6 +6,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MAX_CLIP: usize = 8 * 1024 * 1024;
 pub const MAX_SCREEN: usize = 2 * 1024 * 1024;
+pub const MAX_REMOTE_JPEG: usize = 4 * 1024 * 1024;
+pub const MAX_REMOTE_DIMENSION: u32 = 3840;
 pub const AUDIO_RATE: u32 = 48_000;
 pub const AUDIO_BYTES: usize = 480 * 2 * 2;
 
@@ -62,6 +64,8 @@ pub enum Packet {
         latency_probe: bool,
         #[serde(default)]
         remote_desktop: bool,
+        #[serde(default)]
+        remote_clear: bool,
     },
     Policy(ClipPolicy),
     Clipboard {
@@ -104,6 +108,14 @@ pub enum RemoteMessage {
     End,
     Frame(#[serde(with = "serde_bytes")] Vec<u8>),
     Input(Vec<RemoteInput>),
+    ClearFrame(Arc<ClearFrame>),
+    Cursor(Option<ScreenPoint>),
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ClearFrame {
+    #[serde(with = "serde_bytes")]
+    pub jpeg: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -336,6 +348,7 @@ mod tests {
                 pet_cinema: true,
                 latency_probe: true,
                 remote_desktop: true,
+                remote_clear: true,
             },
         )
         .await?;
@@ -369,6 +382,7 @@ mod tests {
                 pet_cinema: true,
                 latency_probe: true,
                 remote_desktop: true,
+                remote_clear: true,
                 ..
             }
         ));

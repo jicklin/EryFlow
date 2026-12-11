@@ -1,7 +1,11 @@
-use crate::wire::{self, Packet, RemoteInput, RemoteMessage};
+use crate::wire::{self, ClearFrame, Packet, RemoteInput, RemoteMessage, ScreenPoint};
 use anyhow::{Result, ensure};
 use std::{
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread::Thread,
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, watch};
@@ -28,6 +32,8 @@ pub struct RemoteStatus {
     pub peer: String,
     pub token: RemoteToken,
     pub phase: RemotePhase,
+    pub clear: bool,
+    pub cursor: Option<ScreenPoint>,
 }
 
 #[derive(Clone)]
@@ -35,6 +41,16 @@ pub(super) struct RemoteLink {
     pub commands: mpsc::Sender<Packet>,
     pub input: mpsc::Sender<Packet>,
     pub screen: watch::Sender<Option<Packet>>,
+    pub clear: bool,
+    pub cursor: watch::Sender<Option<Packet>>,
+}
+
+pub struct RemoteFrame(pub Arc<ClearFrame>);
+
+impl AsRef<[u8]> for RemoteFrame {
+    fn as_ref(&self) -> &[u8] {
+        &self.0.jpeg
+    }
 }
 
 struct Session {
@@ -42,9 +58,11 @@ struct Session {
     link: RemoteLink,
     deadline: Instant,
     last_input: Instant,
-    frame: Option<Vec<u8>>,
+    frame: Option<RemoteFrame>,
     has_frame: bool,
     inputs: Vec<RemoteInput>,
+    input_worker: Option<Thread>,
+    decoder: Option<Thread>,
 }
 
 #[derive(Default)]
@@ -61,6 +79,8 @@ impl RemoteDesk {
             peer: status.peer.clone(),
             token: status.token,
             phase: status.phase,
+            clear: status.clear,
+            cursor: status.cursor,
         })
     }
 
@@ -88,6 +108,8 @@ impl RemoteDesk {
                 peer: peer.into(),
                 token,
                 phase,
+                clear: link.clear,
+                cursor: None,
             },
             link: link.clone(),
             deadline: Instant::now() + APPROVAL_TIME,
@@ -95,6 +117,8 @@ impl RemoteDesk {
             frame: None,
             has_frame: false,
             inputs: Vec::new(),
+            input_worker: None,
+            decoder: None,
         });
     }
 
@@ -150,6 +174,13 @@ impl RemoteDesk {
         {
             let session = self.current.take().unwrap();
             session.link.screen.send_replace(None);
+            session.link.cursor.send_replace(None);
+            if let Some(worker) = session.input_worker {
+                worker.unpark();
+            }
+            if let Some(decoder) = session.decoder {
+                decoder.unpark();
+            }
             if notify {
                 let _ = session
                     .link
@@ -214,10 +245,24 @@ impl RemoteDesk {
             RemoteMessage::End => self.end(token, "对方结束或拒绝了远程桌面请求。", false),
             RemoteMessage::Frame(frame)
                 if session.status.phase == RemotePhase::Viewing
+                    && !session.link.clear
                     && frame.len() <= wire::MAX_SCREEN
                     && frame.starts_with(b"\xff\xd8") =>
             {
-                session.frame = Some(frame);
+                session.queue_frame(Arc::new(ClearFrame { jpeg: frame }));
+            }
+            RemoteMessage::ClearFrame(frame)
+                if session.status.phase == RemotePhase::Viewing
+                    && session.link.clear
+                    && frame.jpeg.len() <= wire::MAX_REMOTE_JPEG
+                    && frame.jpeg.starts_with(b"\xff\xd8") =>
+            {
+                session.queue_frame(frame);
+            }
+            RemoteMessage::Cursor(cursor)
+                if session.status.phase == RemotePhase::Viewing && session.link.clear =>
+            {
+                session.status.cursor = cursor;
             }
             RemoteMessage::Input(inputs)
                 if session.status.phase == RemotePhase::Sharing && session.has_frame =>
@@ -226,20 +271,42 @@ impl RemoteDesk {
                     self.end(token, "远程输入过多，会话已结束。", true);
                 } else {
                     session.last_input = Instant::now();
-                    session.inputs.extend(inputs);
+                    // Pointer movement can be superseded between clicks, never across them.
+                    for input in inputs {
+                        if let (RemoteInput::Move(_), Some(last @ RemoteInput::Move(_))) =
+                            (input, session.inputs.last_mut())
+                        {
+                            *last = input;
+                        } else {
+                            session.inputs.push(input);
+                        }
+                    }
+                    if !session.inputs.is_empty()
+                        && let Some(worker) = &session.input_worker
+                    {
+                        worker.unpark();
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    pub fn frame(&mut self, token: RemoteToken) -> Option<Vec<u8>> {
+    pub fn frame(&mut self, token: RemoteToken) -> Option<RemoteFrame> {
         self.expire();
         self.current
             .as_mut()
             .filter(|session| session.status.token == token)?
             .frame
             .take()
+    }
+
+    pub fn register_decoder(&mut self, token: RemoteToken, worker: Thread) {
+        if let Some(session) = self.current.as_mut().filter(|session| {
+            session.status.token == token && session.status.phase == RemotePhase::Viewing
+        }) {
+            session.decoder = Some(worker);
+        }
     }
 
     pub fn frame_decoded(&mut self, token: RemoteToken) {
@@ -260,32 +327,59 @@ impl RemoteDesk {
     }
 
     pub fn send_frame(&mut self, token: RemoteToken, frame: Vec<u8>) {
+        self.publish_frame(token, RemoteMessage::Frame(frame));
+    }
+
+    pub fn send_clear_frame(&mut self, token: RemoteToken, frame: Arc<ClearFrame>) {
+        self.publish_frame(token, RemoteMessage::ClearFrame(frame));
+    }
+
+    fn publish_frame(&mut self, token: RemoteToken, frame: RemoteMessage) {
         if self.capture() == Some(token) {
             let session = self.current.as_mut().unwrap();
             session
                 .link
                 .screen
-                .send_replace(Some(Packet::Remote(token.id, RemoteMessage::Frame(frame))));
+                .send_replace(Some(Packet::Remote(token.id, frame)));
             session.has_frame = true;
             session.deadline = Instant::now() + FRAME_TIMEOUT;
+        }
+    }
+
+    pub fn send_cursor(&mut self, token: RemoteToken, cursor: Option<ScreenPoint>) {
+        if self.capture() == Some(token) {
+            let session = self.current.as_mut().unwrap();
+            if session.link.clear && session.status.cursor != cursor {
+                session.status.cursor = cursor;
+                session.link.cursor.send_replace(Some(Packet::Remote(
+                    token.id,
+                    RemoteMessage::Cursor(cursor),
+                )));
+            }
+        }
+    }
+
+    pub fn register_input_worker(&mut self, token: RemoteToken, worker: Thread) {
+        if self.capture() == Some(token) {
+            self.current.as_mut().unwrap().input_worker = Some(worker);
         }
     }
 
     pub fn apply_input(
         &mut self,
         token: RemoteToken,
-        mut apply: impl FnMut(RemoteInput) -> Result<()>,
-    ) {
+        apply: impl FnMut(RemoteInput) -> Result<()>,
+    ) -> bool {
         if self.capture() != Some(token) {
-            return;
+            return false;
         }
         let session = self.current.as_mut().unwrap();
-        for input in std::mem::take(&mut session.inputs) {
-            if let Err(error) = apply(input) {
-                self.end(token, &format!("远程输入失败：{error:#}"), true);
-                break;
-            }
+        let result = session.inputs.drain(..).try_for_each(apply);
+        if let Err(error) = result {
+            self.end(token, &format!("远程输入失败：{error:#}"), true);
+            return false;
         }
+        true
     }
 
     pub fn can_send_input(&mut self, token: RemoteToken) -> bool {
@@ -320,6 +414,15 @@ impl RemoteDesk {
     }
 }
 
+impl Session {
+    fn queue_frame(&mut self, frame: Arc<ClearFrame>) {
+        self.frame = Some(RemoteFrame(frame));
+        if let Some(decoder) = &self.decoder {
+            decoder.unpark();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,6 +436,8 @@ mod tests {
             commands,
             input,
             screen,
+            clear: false,
+            cursor: watch::channel(None).0,
         };
         let mut desk = RemoteDesk::default();
         let token = RemoteToken { link: 7, id: 3 };
@@ -367,6 +472,32 @@ mod tests {
         });
         assert_eq!(applied, 1);
 
+        let button = RemoteInput::Button([3, 4], wire::MouseButton::Left, true);
+        for batch in [
+            vec![RemoteInput::Move([1, 2])],
+            vec![
+                RemoteInput::Move([3, 4]),
+                button,
+                RemoteInput::Move([5, 6]),
+                RemoteInput::Move([7, 8]),
+            ],
+        ] {
+            desk.receive("viewer", token, true, &link, RemoteMessage::Input(batch));
+        }
+        let mut applied = Vec::new();
+        desk.apply_input(token, |event| {
+            applied.push(event);
+            Ok(())
+        });
+        assert!(matches!(
+            applied.as_slice(),
+            [
+                RemoteInput::Move([3, 4]),
+                RemoteInput::Button([3, 4], wire::MouseButton::Left, true),
+                RemoteInput::Move([7, 8])
+            ]
+        ));
+
         desk.receive("viewer", token, true, &link, input());
         desk.disconnected(token.link);
         desk.apply_input(token, |_| panic!("input applied after disconnect"));
@@ -383,6 +514,8 @@ mod tests {
             commands,
             input,
             screen: watch::channel(None).0,
+            clear: false,
+            cursor: watch::channel(None).0,
         };
         let mut desk = RemoteDesk::default();
         desk.request("sharer", 7, false, &link)?;

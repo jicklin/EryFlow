@@ -124,7 +124,9 @@ fn main() -> anyhow::Result<()> {
                     .remote_status()
                     .is_some_and(|status| status.phase == RemotePhase::Incoming)
             })?;
-            let share = sharer.remote_status().unwrap().token;
+            let status = sharer.remote_status().unwrap();
+            assert!(status.clear);
+            let share = status.token;
             let view = viewer.remote_status().unwrap().token;
             assert!(sharer.remote_capture().lock().unwrap().capture().is_none());
             assert!(
@@ -136,22 +138,38 @@ fn main() -> anyhow::Result<()> {
             let mut jpeg = Vec::new();
             image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
                 .encode_image(&image::RgbImage::new(8, 8))?;
-            sharer
-                .remote_capture()
+            let sharing = sharer.remote_capture();
+            let viewing = viewer.remote_capture();
+            sharing
                 .lock()
                 .unwrap()
-                .send_frame(share, jpeg);
+                .send_clear_frame(share, Arc::new(wire::ClearFrame { jpeg }));
+            sharing.lock().unwrap().send_cursor(share, Some([123, 456]));
             let decoded = std::cell::Cell::new(false);
             wait(|| {
-                if let Some(frame) = viewer.remote_frame(view) {
+                if let Some(frame) = viewing.lock().unwrap().frame(view) {
                     decoded.set(
-                        image::load_from_memory_with_format(&frame, image::ImageFormat::Jpeg)
-                            .is_ok(),
+                        image::load_from_memory_with_format(
+                            frame.as_ref(),
+                            image::ImageFormat::Jpeg,
+                        )
+                        .is_ok(),
                     );
                 }
                 decoded.get()
             })?;
-            viewer.remote_frame_decoded(view);
+            viewing.lock().unwrap().frame_decoded(view);
+            wait(|| {
+                viewer
+                    .remote_status()
+                    .is_some_and(|status| status.cursor == Some([123, 456]))
+            })?;
+            sharing.lock().unwrap().send_cursor(share, None);
+            wait(|| {
+                viewer
+                    .remote_status()
+                    .is_some_and(|status| status.cursor.is_none())
+            })?;
             viewer.remote_input(view, vec![wire::RemoteInput::Release])?;
             let received = std::cell::Cell::new(false);
             wait(|| {
@@ -171,7 +189,7 @@ fn main() -> anyhow::Result<()> {
             assert!(viewer.remote_input(view, vec![]).is_err());
         }
         println!(
-            "PASS: bidirectional remote desktop approval, frames, input and termination over paired data links"
+            "PASS: bidirectional remote desktop approval, clear frames, separate cursor, input and termination"
         );
     }
     wait(|| matches!(alpha.pet_route(), Some((0, 2, _))))?;

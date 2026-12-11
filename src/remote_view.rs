@@ -1,8 +1,9 @@
 use crate::{
     network::Network,
-    remote_session::{RemotePhase, RemoteStatus, RemoteToken},
+    remote_session::{RemoteDesk, RemoteFrame, RemotePhase, RemoteStatus, RemoteToken},
     wire::{
-        MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, MouseButton, RemoteInput, RemoteKey, ScreenPoint,
+        MAX_REMOTE_DIMENSION, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, MouseButton, RemoteInput,
+        RemoteKey, ScreenPoint,
     },
 };
 use eframe::egui::{
@@ -10,6 +11,11 @@ use eframe::egui::{
 };
 use std::{
     collections::BTreeSet,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -17,6 +23,7 @@ use std::{
 pub struct Viewer {
     token: Option<RemoteToken>,
     texture: Option<egui::TextureHandle>,
+    decoder: Option<Decoder>,
     input_enabled: bool,
     modifiers: u8,
     buttons: BTreeSet<MouseButton>,
@@ -26,25 +33,31 @@ pub struct Viewer {
 impl Viewer {
     pub fn show(&mut self, ctx: &egui::Context, network: &Network, status: &RemoteStatus) {
         if self.token != Some(status.token) {
+            let decoder = match Decoder::start(ctx.clone(), network.remote_capture(), status.token)
+            {
+                Ok(worker) => worker,
+                Err(error) => {
+                    network.fail_remote(status.token, format!("无法启动画面解码：{error}"));
+                    return;
+                }
+            };
             *self = Self {
                 token: Some(status.token),
+                decoder: Some(decoder),
                 ..Default::default()
             };
         }
-        if let Some(frame) = network.remote_frame(status.token)
-            && let Ok(decoded) = crate::clipboard::decode(&frame, image::ImageFormat::Jpeg, 1920)
+        if let Some(color) = self
+            .decoder
+            .as_ref()
+            .and_then(|decoder| decoder.frame.lock().unwrap().take())
         {
-            let color = egui::ColorImage::from_rgba_unmultiplied(
-                [decoded.width() as usize, decoded.height() as usize],
-                &decoded,
-            );
             if let Some(texture) = &mut self.texture {
                 texture.set(color, egui::TextureOptions::LINEAR);
             } else {
                 self.texture =
                     Some(ctx.load_texture("remote-control", color, egui::TextureOptions::LINEAR));
             }
-            network.remote_frame_decoded(status.token);
         }
 
         let mut events = Vec::new();
@@ -73,6 +86,18 @@ impl Viewer {
                         } else {
                             "点击画面开始控制"
                         });
+                        if let Some(texture) = &self.texture {
+                            let [width, height] = texture.size();
+                            ui.label(format!("{width} × {height}"));
+                        }
+                        let fullscreen =
+                            ctx.input(|input| input.viewport().fullscreen == Some(true));
+                        if ui
+                            .button(if fullscreen { "退出全屏" } else { "全屏" })
+                            .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+                        }
                         if ui
                             .add_enabled(self.input_enabled, egui::Button::new("释放键鼠"))
                             .clicked()
@@ -97,6 +122,19 @@ impl Viewer {
                                 Color32::WHITE,
                             );
                             self.collect_input(ctx, rect, &mut events);
+                            let local_cursor_in_frame = ctx.input(|input| {
+                                input
+                                    .pointer
+                                    .hover_pos()
+                                    .is_some_and(|pos| rect.contains(pos))
+                            });
+                            if status.clear {
+                                if !local_cursor_in_frame && let Some(cursor) = status.cursor {
+                                    paint_cursor(ui.painter(), rect, cursor);
+                                }
+                            } else if local_cursor_in_frame {
+                                ctx.set_cursor_icon(egui::CursorIcon::None);
+                            }
                         } else {
                             ui.centered_and_justified(|ui| ui.label("正在等待对方的共享画面"));
                         }
@@ -240,6 +278,90 @@ impl Viewer {
             }
         });
     }
+}
+
+struct Decoder {
+    frame: Arc<Mutex<Option<egui::ColorImage>>>,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Decoder {
+    fn start(
+        ctx: egui::Context,
+        desk: Arc<Mutex<RemoteDesk>>,
+        token: RemoteToken,
+    ) -> std::io::Result<Self> {
+        let frame = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = thread::Builder::new()
+            .name("remote-desktop-decode".into())
+            .spawn({
+                let output = frame.clone();
+                let stop = stop.clone();
+                move || {
+                    let mut previous: Option<RemoteFrame> = None;
+                    let mut desk_guard = desk.lock().unwrap();
+                    desk_guard.register_decoder(token, thread::current());
+                    drop(desk_guard);
+                    while !stop.load(Ordering::Acquire) {
+                        let pending = desk.lock().unwrap().frame(token);
+                        if let Some(frame) = pending {
+                            if previous
+                                .as_ref()
+                                .is_some_and(|previous| previous.as_ref() == frame.as_ref())
+                            {
+                                desk.lock().unwrap().frame_decoded(token);
+                                continue;
+                            }
+                            if let Ok(decoded) = crate::clipboard::decode(
+                                frame.as_ref(),
+                                image::ImageFormat::Jpeg,
+                                MAX_REMOTE_DIMENSION,
+                            ) {
+                                let color = egui::ColorImage::from_rgba_unmultiplied(
+                                    [decoded.width() as usize, decoded.height() as usize],
+                                    &decoded,
+                                );
+                                *output.lock().unwrap() = Some(color);
+                                desk.lock().unwrap().frame_decoded(token);
+                                previous = Some(frame);
+                                ctx.request_repaint_of(ViewportId::ROOT);
+                            }
+                        } else {
+                            thread::park();
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            frame,
+            stop,
+            worker: Some(worker),
+        })
+    }
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            // The worker owns its output and stops after at most one in-flight decode.
+        }
+    }
+}
+
+fn paint_cursor(painter: &egui::Painter, rect: Rect, [x, y]: ScreenPoint) {
+    let origin = rect.min + rect.size() * vec2(f32::from(x), f32::from(y)) / f32::from(u16::MAX);
+    let arrow = [vec2(0.0, 0.0), vec2(0.0, 15.0), vec2(10.0, 10.0)];
+    painter
+        .with_clip_rect(rect)
+        .add(egui::Shape::convex_polygon(
+            arrow.into_iter().map(|offset| origin + offset).collect(),
+            Color32::WHITE,
+            egui::Stroke::new(1.0_f32, Color32::BLACK),
+        ));
 }
 
 pub enum ShareAction {
