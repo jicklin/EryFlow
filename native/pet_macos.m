@@ -102,7 +102,16 @@ static NSPanel *create_panel(NSRect frame) {
     panel.opaque = NO; panel.backgroundColor = NSColor.clearColor; panel.hasShadow = NO;
     panel.hidesOnDeactivate = NO; panel.ignoresMouseEvents = YES; panel.level = NSFloatingWindowLevel;
     panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+    panel.animationBehavior = NSWindowAnimationBehaviorNone;
     return panel;
+}
+
+static void move_panel(NSPanel *panel, NSPoint origin) {
+    NSRect frame = panel.frame;
+    if (NSEqualPoints(frame.origin, origin)) return;
+    frame.origin = origin;
+    // The pet timer already animates movement. Avoid starting AppKit animations on its ticks.
+    [panel setFrame:frame display:NO animate:NO];
 }
 
 static NSPanel *create_overlay(BOOL displays_home) {
@@ -182,7 +191,7 @@ int ery_pet_update(int slot, int count, uint64_t elapsed, int mode, int skin, in
         NSRect work = screen.visibleFrame;
         if (home_panel) {
             NSPoint home_origin = NSMakePoint(NSMinX(work) + (NSWidth(work)-pet_width)*pet_home_position(scene), NSMinY(work)+2);
-            if (!NSEqualPoints(home_panel.frame.origin, home_origin)) [home_panel setFrameOrigin:home_origin];
+            move_panel(home_panel, home_origin);
             if (!home_panel.visible) {
                 home_panel.contentView.needsDisplay = YES;
                 if (cat.visible) [home_panel orderWindow:NSWindowBelow relativeTo:cat.windowNumber];
@@ -195,7 +204,7 @@ int ery_pet_update(int slot, int count, uint64_t elapsed, int mode, int skin, in
             return;
         }
         NSPoint origin = NSMakePoint(NSMinX(work) + (NSWidth(work)-pet_width)*pose.position, NSMinY(work)+2);
-        if (!NSEqualPoints(cat.frame.origin, origin)) [cat setFrameOrigin:origin];
+        move_panel(cat, origin);
         if (!cat.visible) {
             cat.contentView.needsDisplay = YES;
             [cat orderFrontRegardless];
@@ -223,7 +232,7 @@ static void refresh_reminder(void) {
         }
         if (!screen) return;
         NSRect work = screen.visibleFrame;
-        [reminder_panel setFrameOrigin:NSMakePoint(NSMaxX(work) - pet_reminder_width - 18, NSMinY(work) + 18)];
+        move_panel(reminder_panel, NSMakePoint(NSMaxX(work) - pet_reminder_width - 18, NSMinY(work) + 18));
         view.card = card;
         view.needsDisplay = YES;
         [reminder_panel orderFrontRegardless];
@@ -291,7 +300,7 @@ int ery_pet_theater_play(int story, int role, int dog, int left) {
     int inset = theater_at_edge(story) ? 0 : 18;
     BOOL from_left = (role == theater_guest) != (left != 0);
     CGFloat col = from_left ? NSMinX(work) + inset : NSMaxX(work) - theater_width - inset;
-    [theater_panel setFrameOrigin:NSMakePoint(col, NSMinY(work) + pet_reminder_height + 36)];
+    move_panel(theater_panel, NSMakePoint(col, NSMinY(work) + pet_reminder_height + 36));
     [theater_panel orderFrontRegardless];
     theater_timer = [NSTimer timerWithTimeInterval:theater_tick_ms / 1000.0 repeats:YES block:^(NSTimer *timer) {
         if (theater_live(theater, pet_now())) theater_panel.contentView.needsDisplay = YES;
@@ -332,7 +341,7 @@ int ery_pet_lounge_set(int stock, int left) {
     lounge_left = left;
     NSRect work = screen.visibleFrame;
     CGFloat col = left ? NSMaxX(work) - theater_width : NSMinX(work);
-    [lounge_panel setFrameOrigin:NSMakePoint(col, NSMinY(work) + pet_reminder_height + 36)];
+    move_panel(lounge_panel, NSMakePoint(col, NSMinY(work) + pet_reminder_height + 36));
     lounge_panel.contentView.needsDisplay = YES;
     [lounge_panel orderFrontRegardless];
     return 1;

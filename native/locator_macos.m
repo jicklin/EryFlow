@@ -34,13 +34,16 @@ static void show_pulse(void) {
         panel.ignoresMouseEvents = YES;
         panel.level = NSPopUpMenuWindowLevel;
         panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+        panel.animationBehavior = NSWindowAnimationBehaviorNone;
         panel.contentView = [[EryPulseView alloc] initWithFrame:NSMakeRect(0, 0, 140, 140)];
     }
     NSPoint point = NSEvent.mouseLocation;
     EryPulseView *view = (EryPulseView *)panel.contentView;
     view.radius = 10;
     view.needsDisplay = YES;
-    [panel setFrameOrigin:NSMakePoint(point.x-70, point.y-70)];
+    NSRect frame = panel.frame;
+    frame.origin = NSMakePoint(point.x-70, point.y-70);
+    [panel setFrame:frame display:NO animate:NO];
     [panel orderFrontRegardless];
     [animation invalidate];
     NSTimeInterval start = NSProcessInfo.processInfo.systemUptime;
