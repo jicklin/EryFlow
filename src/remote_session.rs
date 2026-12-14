@@ -39,6 +39,7 @@ pub struct RemoteStatus {
     pub cursor: Option<ScreenPoint>,
     pub resolution: Option<RemoteResolution>,
     pub updates: bool,
+    pub macos: bool,
     pub view_only: bool,
     pub frame_timing: Option<[Duration; 3]>,
 }
@@ -52,6 +53,7 @@ pub(super) struct RemoteLink {
     pub frame_ack: bool,
     pub resolution: bool,
     pub updates: bool,
+    pub macos: bool,
     pub ack: watch::Sender<Option<Packet>>,
     pub cursor: watch::Sender<Option<Packet>>,
 }
@@ -134,6 +136,7 @@ impl RemoteDesk {
                 cursor: None,
                 resolution: link.resolution.then(RemoteResolution::default),
                 updates: link.updates,
+                macos: link.macos,
                 view_only: false,
                 frame_timing: None,
             },
@@ -702,6 +705,7 @@ mod tests {
             frame_ack: true,
             resolution: true,
             updates: true,
+            macos: false,
             ack: watch::channel(None).0,
             cursor: watch::channel(None).0,
         };
@@ -777,6 +781,7 @@ mod tests {
             frame_ack: true,
             resolution: true,
             updates: true,
+            macos: false,
             ack: watch::channel(None).0,
             cursor: watch::channel(None).0,
         };
@@ -823,6 +828,7 @@ mod tests {
             frame_ack: false,
             resolution: false,
             updates: false,
+            macos: false,
             ack: watch::channel(None).0,
             cursor: watch::channel(None).0,
         };
@@ -905,6 +911,7 @@ mod tests {
             frame_ack: false,
             resolution: false,
             updates: false,
+            macos: false,
             ack: watch::channel(None).0,
             cursor: watch::channel(None).0,
         };

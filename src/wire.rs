@@ -74,6 +74,8 @@ pub enum Packet {
         remote_resolution: bool,
         #[serde(default)]
         remote_updates: bool,
+        #[serde(default)]
+        remote_macos: bool,
     },
     Policy(ClipPolicy),
     Clipboard {
@@ -355,6 +357,7 @@ mod tests {
                 pet_cinema: false,
                 latency_probe: false,
                 remote_updates: false,
+                remote_macos: false,
                 ..
             }
         ));
@@ -375,6 +378,7 @@ mod tests {
                 remote_frame_ack: true,
                 remote_resolution: true,
                 remote_updates: true,
+                remote_macos: true,
             },
         )
         .await?;
@@ -412,6 +416,7 @@ mod tests {
                 remote_frame_ack: true,
                 remote_resolution: true,
                 remote_updates: true,
+                remote_macos: true,
                 ..
             }
         ));

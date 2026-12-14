@@ -19,12 +19,42 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(windows)]
+mod windows_modifiers;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum KeyboardLayout {
+    #[default]
+    Native,
+    #[cfg(any(windows, test))]
+    MacKeycaps,
+}
+
+impl KeyboardLayout {
+    fn modifiers(self, value: egui::Modifiers, windows_key: bool) -> u8 {
+        let (option, command) = match self {
+            Self::Native => (value.alt, value.mac_cmd || windows_key),
+            #[cfg(any(windows, test))]
+            Self::MacKeycaps => (windows_key, value.alt),
+        };
+        u8::from(value.ctrl) * MOD_CTRL
+            | u8::from(value.shift) * MOD_SHIFT
+            | u8::from(option) * MOD_ALT
+            | u8::from(command) * MOD_SUPER
+    }
+}
+
 #[derive(Default)]
 pub struct Viewer {
     token: Option<RemoteToken>,
     texture: Option<egui::TextureHandle>,
     decoder: Option<Decoder>,
     input_enabled: bool,
+    keyboard_layout: KeyboardLayout,
+    #[cfg(windows)]
+    keyboard_popup_open: bool,
+    #[cfg(windows)]
+    windows_modifiers: Option<windows_modifiers::Capture>,
     modifiers: u8,
     buttons: BTreeSet<MouseButton>,
     last_send: Option<Instant>,
@@ -91,6 +121,12 @@ impl Viewer {
                 token: Some(status.token),
                 decoder: Some(decoder),
                 read_only: status.view_only,
+                #[cfg(windows)]
+                keyboard_layout: if status.macos {
+                    KeyboardLayout::MacKeycaps
+                } else {
+                    KeyboardLayout::Native
+                },
                 ..Default::default()
             };
         }
@@ -152,6 +188,10 @@ impl Viewer {
                         .map(FileRequest::Dropped)
                 });
                 let mut resolution_menu_used = self.resolution_popup_open;
+                #[cfg(windows)]
+                let mut keyboard_menu_used = self.keyboard_popup_open;
+                #[cfg(not(windows))]
+                let keyboard_menu_used = false;
                 let (fullscreen, maximized) = ctx.input(|input| {
                     let viewport = input.viewport();
                     (
@@ -163,6 +203,7 @@ impl Viewer {
                 let pointer = ctx.input(|input| input.pointer.hover_pos());
                 let reveal = Rect::from_center_size(screen.center_top(), vec2(180.0, 14.0));
                 let show_toolbar = self.resolution_popup_open
+                    || keyboard_menu_used
                     || pointer.is_some_and(|pos| {
                         reveal.contains(pos)
                             || self
@@ -199,6 +240,30 @@ impl Viewer {
                         {
                             self.read_only = !self.read_only;
                             self.release(&mut events);
+                        }
+                        #[cfg(windows)]
+                        if !status.view_only {
+                            let choice = egui::ComboBox::from_id_salt("remote-keyboard-layout")
+                                .selected_text(match self.keyboard_layout {
+                                    KeyboardLayout::Native => "键盘 · 原始键位",
+                                    KeyboardLayout::MacKeycaps => "键盘 · Mac 键帽",
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.keyboard_layout,
+                                        KeyboardLayout::Native,
+                                        "原始键位（Win → Cmd，Alt → Option）",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.keyboard_layout,
+                                        KeyboardLayout::MacKeycaps,
+                                        "Mac 键帽（Alt → Cmd，Win → Option）",
+                                    );
+                                });
+                            self.keyboard_popup_open =
+                                egui::ComboBox::is_open(ctx, choice.response.id);
+                            keyboard_menu_used |=
+                                self.keyboard_popup_open || choice.response.clicked();
                         }
                         if ui.button("发送文件…").clicked() {
                             file_request = Some(FileRequest::Choose);
@@ -313,7 +378,11 @@ impl Viewer {
                                 Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
                                 Color32::WHITE,
                             );
-                            if resolution_menu_used || self.read_only || file_request.is_some() {
+                            if resolution_menu_used
+                                || keyboard_menu_used
+                                || self.read_only
+                                || file_request.is_some()
+                            {
                                 self.release(&mut events);
                             } else {
                                 self.collect_input(ctx, rect, area, &mut events);
@@ -340,6 +409,15 @@ impl Viewer {
                     });
                 if file_request.is_some() && fullscreen {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                }
+                #[cfg(windows)]
+                if self.input_enabled && !end {
+                    let modifiers = self
+                        .windows_modifiers
+                        .get_or_insert_with(windows_modifiers::Capture::new);
+                    modifiers.focus(&viewer_title(&status.peer));
+                } else if let Some(modifiers) = &self.windows_modifiers {
+                    modifiers.blur();
                 }
                 end
             },
@@ -370,6 +448,10 @@ impl Viewer {
     }
 
     fn release(&mut self, out: &mut Vec<RemoteInput>) {
+        #[cfg(windows)]
+        if let Some(modifiers) = &self.windows_modifiers {
+            modifiers.blur();
+        }
         if self.input_enabled {
             self.input_enabled = false;
             self.modifiers = 0;
@@ -379,10 +461,11 @@ impl Viewer {
     }
 
     fn send_modifiers(&mut self, value: egui::Modifiers, out: &mut Vec<RemoteInput>) {
-        let next = u8::from(value.ctrl) * MOD_CTRL
-            | u8::from(value.shift) * MOD_SHIFT
-            | u8::from(value.alt) * MOD_ALT
-            | u8::from(value.mac_cmd) * MOD_SUPER;
+        #[cfg(windows)]
+        let windows_key = windows_modifiers::pressed();
+        #[cfg(not(windows))]
+        let windows_key = false;
+        let next = self.keyboard_layout.modifiers(value, windows_key);
         if self.modifiers != next {
             self.modifiers = next;
             out.push(RemoteInput::Modifiers(next));
@@ -413,6 +496,7 @@ impl Viewer {
                     Event::PointerMoved(pos) => {
                         pointer = Some(pos);
                         if self.input_enabled && (on_desktop(pos) || !self.buttons.is_empty()) {
+                            self.send_modifiers(input.modifiers, out);
                             let movement = RemoteInput::Move(screen_point(pos));
                             if let Some(last @ RemoteInput::Move(_)) = out.last_mut() {
                                 *last = movement;
@@ -540,9 +624,13 @@ fn desktop_rect(
     (area, Rect::from_min_size(origin.to_pos2(), size))
 }
 
+fn viewer_title(peer: &str) -> String {
+    format!("EryFlow · 远程桌面 · {peer}")
+}
+
 fn viewer_window(peer: &str, opening: bool) -> ViewportBuilder {
     let view = ViewportBuilder::default()
-        .with_title(format!("EryFlow · 远程桌面 · {peer}"))
+        .with_title(viewer_title(peer))
         .with_decorations(true)
         .with_resizable(true)
         .with_maximize_button(true)
@@ -590,6 +678,75 @@ fn resize_grip(ctx: &egui::Context, enabled: bool) -> bool {
 #[cfg(test)]
 mod window_tests {
     use super::*;
+
+    #[test]
+    fn mac_keycaps_send_command_before_undo_and_modified_click() {
+        let ctx = egui::Context::default();
+        let command = egui::Modifiers::ALT;
+        let position = pos2(80.0, 80.0);
+        let desktop = Rect::from_min_max(Pos2::ZERO, pos2(200.0, 200.0));
+        let mut viewer = Viewer {
+            keyboard_layout: KeyboardLayout::MacKeycaps,
+            input_enabled: true,
+            ..Default::default()
+        };
+        let key = |pressed| Event::Key {
+            key: egui::Key::Z,
+            physical_key: Some(egui::Key::Z),
+            pressed,
+            repeat: false,
+            modifiers: command,
+        };
+        let click = |pressed| Event::PointerButton {
+            pos: position,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: command,
+        };
+        let _ = ctx.run(
+            egui::RawInput {
+                focused: true,
+                events: vec![key(true), key(false), click(true), click(false)],
+                ..Default::default()
+            },
+            |ctx| {
+                let mut events = Vec::new();
+                viewer.collect_input(ctx, desktop, desktop, &mut events);
+                assert!(matches!(
+                    events.as_slice(),
+                    [
+                        RemoteInput::Modifiers(MOD_SUPER),
+                        RemoteInput::Key(RemoteKey::Z, true),
+                        RemoteInput::Key(RemoteKey::Z, false),
+                        RemoteInput::Button(_, MouseButton::Left, true),
+                        RemoteInput::Button(_, MouseButton::Left, false),
+                        RemoteInput::Modifiers(0),
+                    ]
+                ));
+            },
+        );
+    }
+
+    #[test]
+    fn mac_keycaps_keep_control_and_shift_and_turn_win_into_option() {
+        let control_shift = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
+        assert_eq!(
+            KeyboardLayout::MacKeycaps.modifiers(control_shift, true),
+            MOD_CTRL | MOD_SHIFT | MOD_ALT
+        );
+        assert_eq!(
+            KeyboardLayout::MacKeycaps.modifiers(egui::Modifiers::ALT, true),
+            MOD_SUPER | MOD_ALT
+        );
+        assert_eq!(
+            KeyboardLayout::Native.modifiers(egui::Modifiers::ALT, true),
+            MOD_ALT | MOD_SUPER
+        );
+        assert_eq!(
+            KeyboardLayout::Native.modifiers(egui::Modifiers::MAC_CMD, false),
+            MOD_SUPER
+        );
+    }
 
     #[test]
     fn retina_frame_aligns_to_physical_pixels_at_fractional_dpi() {
