@@ -2,7 +2,6 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <dispatch/dispatch.h>
 #include <stdbool.h>
-#include <stdlib.h>
 
 @interface EryDisplayDescriptor : NSObject
 @property(nonatomic) unsigned int vendorID;
@@ -41,7 +40,7 @@ static EryVirtualDisplay *createVirtualScreen(void) {
     descriptor.name = @"EryFlow 1080p";
     descriptor.vendorID = 0x4552;
     descriptor.productID = 1080;
-    unsigned int serial = arc4random() | 1u;
+    const unsigned int serial = 0x45525901;
     if ([descriptor respondsToSelector:@selector(setSerialNum:)]) descriptor.serialNum = serial;
     if ([descriptor respondsToSelector:@selector(setSerialNumber:)]) descriptor.serialNumber = serial;
     descriptor.maxPixelsWide = 1920;

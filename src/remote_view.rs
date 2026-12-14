@@ -400,6 +400,8 @@ impl Viewer {
         let toolbar = self.floating_toolbar;
         let on_desktop =
             |pos| visible.contains(pos) && !toolbar.is_some_and(|bar| bar.contains(pos));
+        let density = ctx.pixels_per_point();
+        let screen_point = |pos| point(rect, pos, density);
         ctx.input(|input| {
             if !input.focused || input.viewport().minimized == Some(true) || !rect.is_positive() {
                 self.release(out);
@@ -411,7 +413,7 @@ impl Viewer {
                     Event::PointerMoved(pos) => {
                         pointer = Some(pos);
                         if self.input_enabled && (on_desktop(pos) || !self.buttons.is_empty()) {
-                            let movement = RemoteInput::Move(point(rect, pos));
+                            let movement = RemoteInput::Move(screen_point(pos));
                             if let Some(last @ RemoteInput::Move(_)) = out.last_mut() {
                                 *last = movement;
                             } else {
@@ -443,7 +445,7 @@ impl Viewer {
                             continue;
                         }
                         self.send_modifiers(modifiers, out);
-                        out.push(RemoteInput::Button(point(rect, pos), button, pressed));
+                        out.push(RemoteInput::Button(screen_point(pos), button, pressed));
                     }
                     Event::MouseWheel {
                         unit,
@@ -459,7 +461,7 @@ impl Viewer {
                             };
                             let delta = delta * scale;
                             out.push(RemoteInput::Wheel(
-                                point(rect, pos),
+                                screen_point(pos),
                                 delta.x.round() as i16,
                                 delta.y.round() as i16,
                             ));
@@ -635,9 +637,28 @@ mod window_tests {
                 let (area, rect) = desktop_rect(ui, vec2(1920.0, 1080.0), true, &mut pan);
                 assert_eq!(rect.size(), vec2(960.0, 540.0));
                 assert_eq!(area.min - rect.min, vec2(120.0, 50.0));
-                assert_eq!(point(rect, area.min + vec2(120.0, 85.0)), [16384, 16384]);
+                let mapped = point(rect, area.min + vec2(120.0, 85.0), 2.0);
+                assert_eq!(
+                    crate::remote_input::cursor_position(mapped, (0, 0, 1920, 1080)),
+                    (480, 270)
+                );
             });
         });
+    }
+
+    #[test]
+    fn physical_screen_edges_reach_the_virtual_desktop_at_any_scale() {
+        for density in [1.0, 1.25, 1.5, 2.0] {
+            for size in [vec2(1920.0, 1080.0), vec2(960.0, 540.0)] {
+                let rect = Rect::from_min_size(pos2(12.0, 80.0), size / density);
+                let last = rect.max - vec2(1.0, 1.0) / density;
+                assert_eq!(point(rect, rect.min, density), [0, 0]);
+                assert_eq!(point(rect, last, density), [u16::MAX, u16::MAX]);
+                let bottom = point(rect, pos2(rect.center().x, last.y), density);
+                let cursor = crate::remote_input::cursor_position(bottom, (-1920, 50, 1920, 1080));
+                assert_eq!(cursor.1, 1129);
+            }
+        }
     }
 
     #[test]
@@ -893,8 +914,10 @@ pub fn share_window(
     )
 }
 
-fn point(rect: Rect, pos: Pos2) -> ScreenPoint {
-    let normalized = (pos - rect.min) / rect.size();
+fn point(rect: Rect, pos: Pos2, density: f32) -> ScreenPoint {
+    let last_pixel =
+        ((rect.size() * density).round() - egui::Vec2::splat(1.0)).max(egui::Vec2::splat(1.0));
+    let normalized = (pos - rect.min) * density / last_pixel;
     [normalized.x, normalized.y]
         .map(|axis| (axis.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16)
 }

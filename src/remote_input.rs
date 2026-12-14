@@ -40,6 +40,18 @@ pub struct InputState {
     click: Option<(MouseButton, (i32, i32), std::time::Instant, i64)>,
 }
 
+pub(super) fn cursor_position(
+    point: ScreenPoint,
+    (left, top, width, height): (i32, i32, u32, u32),
+) -> (i32, i32) {
+    let scale = |value: u16, extent: u32| {
+        let range = i64::from(u16::MAX);
+        let offset = i64::from(value) * i64::from(extent.saturating_sub(1));
+        ((offset + range / 2) / range) as i32
+    };
+    (left + scale(point[0], width), top + scale(point[1], height))
+}
+
 impl InputState {
     pub fn apply(&mut self, input: RemoteInput, bounds: (i32, i32, u32, u32)) -> Result<()> {
         match input {
@@ -87,12 +99,8 @@ impl InputState {
     }
 
     fn move_cursor(&mut self, point: ScreenPoint, bounds: (i32, i32, u32, u32)) -> Result<()> {
-        let (left, top, width, height) = bounds;
-        ensure!(width > 0 && height > 0, "显示器不可用");
-        let scale = |value, extent: u32| {
-            (i64::from(value) * i64::from(extent - 1) / i64::from(u16::MAX)) as i32
-        };
-        self.cursor = (left + scale(point[0], width), top + scale(point[1], height));
+        ensure!(bounds.2 > 0 && bounds.3 > 0, "显示器不可用");
+        self.cursor = cursor_position(point, bounds);
         self.post_move()
     }
 
