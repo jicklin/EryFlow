@@ -125,7 +125,7 @@ fn main() -> anyhow::Result<()> {
                     .is_some_and(|status| status.phase == RemotePhase::Incoming)
             })?;
             let status = sharer.remote_status().unwrap();
-            assert!(status.clear);
+            assert!(status.clear && status.updates);
             let share = status.token;
             let view = viewer.remote_status().unwrap().token;
             assert!(sharer.remote_capture().lock().unwrap().capture().is_none());
@@ -180,6 +180,29 @@ fn main() -> anyhow::Result<()> {
                 sharing.lock().unwrap().capture_resolution(share)
                     == Some(wire::RemoteResolution::Sharp)
             })?;
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbImage::new(2, 2).write_to(&mut png, image::ImageFormat::Png)?;
+            sharing
+                .lock()
+                .unwrap()
+                .send_region(share, [3, 4], png.into_inner());
+            wait(|| {
+                let mut desk = viewing.lock().unwrap();
+                let Some(frame) = desk.frame(view) else {
+                    return false;
+                };
+                assert!(matches!(
+                    frame.image,
+                    remote_session::FrameData::Region([3, 4], _)
+                ));
+                assert_eq!(image::load_from_memory(frame.as_ref()).unwrap().width(), 2);
+                desk.frame_displayed(view, frame.sequence);
+                true
+            })?;
+            wait(|| sharing.lock().unwrap().ready_for_frame(share))?;
+            sharing.lock().unwrap().send_unchanged(share);
+            wait(|| sharing.lock().unwrap().ready_for_frame(share))?;
+            assert!(viewing.lock().unwrap().frame(view).is_none());
             sharing.lock().unwrap().send_cursor(share, None);
             wait(|| {
                 viewer
@@ -204,8 +227,19 @@ fn main() -> anyhow::Result<()> {
             wait(|| sharer.remote_status().is_none())?;
             assert!(viewer.remote_input(view, vec![]).is_err());
         }
+        beta.request_remote("host")?;
+        wait(|| hostnet.remote_status().is_some())?;
+        let share = hostnet.remote_status().unwrap().token;
+        hostnet
+            .remote_capture()
+            .lock()
+            .unwrap()
+            .allow_view_only(share)?;
+        wait(|| beta.remote_status().is_some_and(|status| status.view_only))?;
+        beta.end_remote(beta.remote_status().unwrap().token);
+        wait(|| hostnet.remote_status().is_none())?;
         println!(
-            "PASS: bidirectional remote desktop approval, frame pacing, resolution switching, cursor, input and termination"
+            "PASS: bidirectional remote desktop approval, view-only, partial frames, idle refresh, pacing, resolution, cursor, input and termination"
         );
     }
     wait(|| matches!(alpha.pet_route(), Some((0, 2, _))))?;

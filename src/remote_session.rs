@@ -30,6 +30,7 @@ pub struct RemoteToken {
     pub id: u64,
 }
 
+#[derive(Clone)]
 pub struct RemoteStatus {
     pub peer: String,
     pub token: RemoteToken,
@@ -37,6 +38,8 @@ pub struct RemoteStatus {
     pub clear: bool,
     pub cursor: Option<ScreenPoint>,
     pub resolution: Option<RemoteResolution>,
+    pub updates: bool,
+    pub view_only: bool,
 }
 
 #[derive(Clone)]
@@ -47,18 +50,27 @@ pub(super) struct RemoteLink {
     pub clear: bool,
     pub frame_ack: bool,
     pub resolution: bool,
+    pub updates: bool,
     pub ack: watch::Sender<Option<Packet>>,
     pub cursor: watch::Sender<Option<Packet>>,
 }
 
+pub enum FrameData {
+    Full(Arc<ClearFrame>),
+    Region([u16; 2], Vec<u8>),
+}
+
 pub struct RemoteFrame {
-    pub image: Arc<ClearFrame>,
+    pub image: FrameData,
     pub sequence: Option<u64>,
 }
 
 impl AsRef<[u8]> for RemoteFrame {
     fn as_ref(&self) -> &[u8] {
-        &self.image.jpeg
+        match &self.image {
+            FrameData::Full(frame) => &frame.jpeg,
+            FrameData::Region(_, png) => png,
+        }
     }
 }
 
@@ -85,15 +97,7 @@ pub(super) struct RemoteDesk {
 impl RemoteDesk {
     pub fn status(&mut self) -> Option<RemoteStatus> {
         self.expire();
-        let status = &self.current.as_ref()?.status;
-        Some(RemoteStatus {
-            peer: status.peer.clone(),
-            token: status.token,
-            phase: status.phase,
-            clear: status.clear,
-            cursor: status.cursor,
-            resolution: status.resolution,
-        })
+        Some(self.current.as_ref()?.status.clone())
     }
 
     fn expire(&mut self) {
@@ -123,6 +127,8 @@ impl RemoteDesk {
                 clear: link.clear,
                 cursor: None,
                 resolution: link.resolution.then(RemoteResolution::default),
+                updates: link.updates,
+                view_only: false,
             },
             link: link.clone(),
             deadline: Instant::now() + APPROVAL_TIME,
@@ -160,6 +166,14 @@ impl RemoteDesk {
     }
 
     pub fn respond(&mut self, token: RemoteToken, allow: bool) -> Result<()> {
+        self.answer(token, allow, false)
+    }
+
+    pub fn allow_view_only(&mut self, token: RemoteToken) -> Result<()> {
+        self.answer(token, true, true)
+    }
+
+    fn answer(&mut self, token: RemoteToken, allow: bool, view_only: bool) -> Result<()> {
         self.expire();
         let session = self.current.as_mut().filter(|session| {
             session.status.token == token && session.status.phase == RemotePhase::Incoming
@@ -168,10 +182,17 @@ impl RemoteDesk {
             anyhow::bail!("远程桌面请求已结束")
         };
         if allow {
+            ensure!(!view_only || session.link.updates, "对方版本不支持仅查看");
+            let reply = if view_only {
+                RemoteMessage::ViewOnly
+            } else {
+                RemoteMessage::Accept
+            };
             session
                 .link
                 .commands
-                .try_send(Packet::Remote(token.id, RemoteMessage::Accept))?;
+                .try_send(Packet::Remote(token.id, reply))?;
+            session.status.view_only = view_only;
             session.status.phase = RemotePhase::Sharing;
             session.deadline = Instant::now() + FRAME_TIMEOUT;
             session.last_input = Instant::now();
@@ -254,7 +275,14 @@ impl RemoteDesk {
             return;
         };
         match message {
-            RemoteMessage::Accept if session.status.phase == RemotePhase::Requested => {
+            RemoteMessage::Accept | RemoteMessage::ViewOnly
+                if session.status.phase == RemotePhase::Requested =>
+            {
+                let view_only = matches!(message, RemoteMessage::ViewOnly);
+                if view_only && !session.link.updates {
+                    return;
+                }
+                session.status.view_only = view_only;
                 session.status.phase = RemotePhase::Viewing;
                 session.deadline = Instant::now() + FRAME_TIMEOUT;
             }
@@ -265,7 +293,7 @@ impl RemoteDesk {
                     && frame.len() <= wire::MAX_SCREEN
                     && frame.starts_with(b"\xff\xd8") =>
             {
-                session.queue_frame(Arc::new(ClearFrame { jpeg: frame }), None);
+                session.queue_frame(FrameData::Full(Arc::new(ClearFrame { jpeg: frame })), None);
             }
             RemoteMessage::ClearFrame(frame)
                 if session.status.phase == RemotePhase::Viewing
@@ -274,17 +302,31 @@ impl RemoteDesk {
                     && frame.jpeg.len() <= wire::MAX_REMOTE_JPEG
                     && frame.jpeg.starts_with(b"\xff\xd8") =>
             {
-                session.queue_frame(frame, None);
+                session.queue_frame(FrameData::Full(frame), None);
             }
             RemoteMessage::PacedFrame(sequence, frame)
                 if session.status.phase == RemotePhase::Viewing
                     && session.link.frame_ack
+                    && session.awaiting_ack.is_none()
                     && sequence == session.next_frame
                     && frame.jpeg.len() <= wire::MAX_REMOTE_JPEG
                     && frame.jpeg.starts_with(b"\xff\xd8") =>
             {
                 session.next_frame += 1;
-                session.queue_frame(frame, Some(sequence));
+                session.queue_frame(FrameData::Full(frame), Some(sequence));
+            }
+            RemoteMessage::Region(sequence, origin, png)
+                if session.accepts_update(sequence)
+                    && png.len() <= wire::MAX_REGION_BYTES
+                    && png.starts_with(b"\x89PNG\r\n\x1a\n") =>
+            {
+                session.next_frame += 1;
+                session.queue_frame(FrameData::Region(origin, png), Some(sequence));
+            }
+            RemoteMessage::Unchanged(sequence) if session.accepts_update(sequence) => {
+                session.next_frame += 1;
+                session.awaiting_ack = Some(sequence);
+                self.frame_displayed(token, Some(sequence));
             }
             RemoteMessage::FrameAck(sequence)
                 if session.status.phase == RemotePhase::Sharing
@@ -306,6 +348,9 @@ impl RemoteDesk {
             RemoteMessage::Input(inputs)
                 if session.status.phase == RemotePhase::Sharing && session.has_frame =>
             {
+                if session.status.view_only && !inputs.is_empty() {
+                    return;
+                }
                 if inputs.len() > MAX_INPUTS.saturating_sub(session.inputs.len()) {
                     self.end(token, "远程输入过多，会话已结束。", true);
                 } else {
@@ -351,8 +396,12 @@ impl RemoteDesk {
     pub fn frame_displayed(&mut self, token: RemoteToken, sequence: Option<u64>) {
         self.expire();
         if let Some(session) = self.current.as_mut().filter(|session| {
-            session.status.token == token && session.status.phase == RemotePhase::Viewing
+            session.status.token == token
+                && session.status.phase == RemotePhase::Viewing
+                && session.link.frame_ack == sequence.is_some()
+                && session.awaiting_ack == sequence
         }) {
+            session.awaiting_ack = None;
             session.has_frame = true;
             session.deadline = Instant::now() + FRAME_TIMEOUT;
             if let Some(sequence) = sequence {
@@ -378,6 +427,27 @@ impl RemoteDesk {
 
     pub fn send_clear_frame(&mut self, token: RemoteToken, frame: Arc<ClearFrame>) {
         self.publish_frame(token, RemoteMessage::ClearFrame(frame));
+    }
+
+    pub fn send_region(&mut self, token: RemoteToken, origin: [u16; 2], png: Vec<u8>) {
+        if let Some(session) = &self.current
+            && session.link.updates
+            && session.has_frame
+        {
+            self.publish_frame(
+                token,
+                RemoteMessage::Region(session.next_frame, origin, png),
+            );
+        }
+    }
+
+    pub fn send_unchanged(&mut self, token: RemoteToken) {
+        if let Some(session) = &self.current
+            && session.link.updates
+            && session.has_frame
+        {
+            self.publish_frame(token, RemoteMessage::Unchanged(session.next_frame));
+        }
     }
 
     pub fn ready_for_frame(&mut self, token: RemoteToken) -> bool {
@@ -423,14 +493,16 @@ impl RemoteDesk {
     fn publish_frame(&mut self, token: RemoteToken, frame: RemoteMessage) {
         if self.ready_for_frame(token) {
             let session = self.current.as_mut().unwrap();
-            let frame = match frame {
-                RemoteMessage::ClearFrame(frame) if session.link.frame_ack => {
-                    let sequence = session.next_frame;
-                    session.next_frame += 1;
-                    session.awaiting_ack = Some(sequence);
-                    RemoteMessage::PacedFrame(sequence, frame)
+            let frame = if session.link.frame_ack {
+                let sequence = session.next_frame;
+                session.next_frame += 1;
+                session.awaiting_ack = Some(sequence);
+                match frame {
+                    RemoteMessage::ClearFrame(frame) => RemoteMessage::PacedFrame(sequence, frame),
+                    frame => frame,
                 }
-                frame => frame,
+            } else {
+                frame
             };
             session
                 .link
@@ -495,6 +567,10 @@ impl RemoteDesk {
         }) else {
             anyhow::bail!("远程桌面未就绪")
         };
+        ensure!(
+            !session.status.view_only || inputs.is_empty(),
+            "对方仅允许查看"
+        );
         if inputs.len() > MAX_INPUTS
             || session
                 .link
@@ -510,7 +586,16 @@ impl RemoteDesk {
 }
 
 impl Session {
-    fn queue_frame(&mut self, image: Arc<ClearFrame>, sequence: Option<u64>) {
+    fn accepts_update(&self, sequence: u64) -> bool {
+        self.status.phase == RemotePhase::Viewing
+            && self.link.updates
+            && self.has_frame
+            && self.awaiting_ack.is_none()
+            && sequence == self.next_frame
+    }
+
+    fn queue_frame(&mut self, image: FrameData, sequence: Option<u64>) {
+        self.awaiting_ack = sequence;
         self.frame = Some(RemoteFrame { image, sequence });
         if let Some(decoder) = &self.decoder {
             decoder.unpark();
@@ -521,6 +606,82 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_only_blocks_input_on_both_ends_and_updates_require_display_ack() -> Result<()> {
+        let (commands, _command_in) = mpsc::channel(8);
+        let (input, mut input_in) = mpsc::channel(4);
+        let link = RemoteLink {
+            commands,
+            input,
+            screen: watch::channel(None).0,
+            clear: true,
+            frame_ack: true,
+            resolution: true,
+            updates: true,
+            ack: watch::channel(None).0,
+            cursor: watch::channel(None).0,
+        };
+        let mut sharing = RemoteDesk::default();
+        let mut viewing = RemoteDesk::default();
+        viewing.request("sharer", 7, false, &link)?;
+        let token = viewing.status().unwrap().token;
+        sharing.receive("viewer", token, true, &link, RemoteMessage::Request);
+        assert!(
+            sharing
+                .allow_view_only(RemoteToken { link: 8, ..token })
+                .is_err()
+        );
+        sharing.allow_view_only(token)?;
+        viewing.receive("sharer", token, false, &link, RemoteMessage::ViewOnly);
+        let full = Arc::new(ClearFrame {
+            jpeg: vec![255, 216],
+        });
+        sharing.send_clear_frame(token, full.clone());
+        sharing.receive(
+            "viewer",
+            token,
+            true,
+            &link,
+            RemoteMessage::Input(vec![RemoteInput::Release]),
+        );
+        assert!(sharing.apply_input(token, |_| panic!("read-only input was applied")));
+        let patch =
+            |sequence| RemoteMessage::Region(sequence, [1, 1], b"\x89PNG\r\n\x1a\n".to_vec());
+        viewing.receive("sharer", token, false, &link, patch(1));
+        assert!(viewing.frame(token).is_none());
+        viewing.receive(
+            "sharer",
+            token,
+            false,
+            &link,
+            RemoteMessage::PacedFrame(1, full),
+        );
+        assert_eq!(viewing.frame(token).unwrap().sequence, Some(1));
+        viewing.frame_displayed(token, Some(2));
+        viewing.receive("sharer", token, false, &link, patch(2));
+        assert!(viewing.frame(token).is_none());
+        viewing.frame_displayed(token, Some(1));
+        assert!(
+            viewing
+                .send_input(token, vec![RemoteInput::Release])
+                .is_err()
+        );
+        viewing.send_input(token, vec![])?;
+        assert!(
+            matches!(input_in.try_recv()?, Packet::Remote(_, RemoteMessage::Input(inputs)) if inputs.is_empty())
+        );
+        viewing.receive("sharer", token, false, &link, patch(2));
+        viewing.receive("sharer", token, false, &link, patch(3));
+        assert_eq!(viewing.frame(token).unwrap().sequence, Some(2));
+        viewing.frame_displayed(token, Some(2));
+        viewing.receive("sharer", token, false, &link, RemoteMessage::Unchanged(3));
+        assert!(matches!(
+            &*link.ack.borrow(),
+            Some(Packet::Remote(_, RemoteMessage::FrameAck(3)))
+        ));
+        Ok(())
+    }
 
     #[test]
     fn input_requires_local_approval_a_frame_and_the_same_connection() -> Result<()> {
@@ -534,6 +695,7 @@ mod tests {
             clear: false,
             frame_ack: false,
             resolution: false,
+            updates: false,
             ack: watch::channel(None).0,
             cursor: watch::channel(None).0,
         };
@@ -615,6 +777,7 @@ mod tests {
             clear: false,
             frame_ack: false,
             resolution: false,
+            updates: false,
             ack: watch::channel(None).0,
             cursor: watch::channel(None).0,
         };

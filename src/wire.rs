@@ -8,6 +8,8 @@ pub const MAX_CLIP: usize = 8 * 1024 * 1024;
 pub const MAX_SCREEN: usize = 2 * 1024 * 1024;
 pub const MAX_REMOTE_JPEG: usize = 4 * 1024 * 1024;
 pub const MAX_REMOTE_DIMENSION: u32 = 3840;
+pub const MAX_REGION_BYTES: usize = 128 * 1024;
+pub const MAX_REGION_PIXELS: u32 = 256 * 1024;
 pub const AUDIO_RATE: u32 = 48_000;
 pub const AUDIO_BYTES: usize = 480 * 2 * 2;
 
@@ -70,6 +72,8 @@ pub enum Packet {
         remote_frame_ack: bool,
         #[serde(default)]
         remote_resolution: bool,
+        #[serde(default)]
+        remote_updates: bool,
     },
     Policy(ClipPolicy),
     Clipboard {
@@ -117,6 +121,9 @@ pub enum RemoteMessage {
     PacedFrame(u64, Arc<ClearFrame>),
     FrameAck(u64),
     SetResolution(RemoteResolution),
+    ViewOnly,
+    Region(u64, [u16; 2], #[serde(with = "serde_bytes")] Vec<u8>),
+    Unchanged(u64),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,6 +354,7 @@ mod tests {
                 pet_lounge: None,
                 pet_cinema: false,
                 latency_probe: false,
+                remote_updates: false,
                 ..
             }
         ));
@@ -366,6 +374,7 @@ mod tests {
                 remote_clear: true,
                 remote_frame_ack: true,
                 remote_resolution: true,
+                remote_updates: true,
             },
         )
         .await?;
@@ -402,6 +411,7 @@ mod tests {
                 remote_clear: true,
                 remote_frame_ack: true,
                 remote_resolution: true,
+                remote_updates: true,
                 ..
             }
         ));

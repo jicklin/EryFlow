@@ -1,6 +1,6 @@
 use crate::{
     network::Network,
-    remote_session::{RemoteDesk, RemoteFrame, RemotePhase, RemoteStatus, RemoteToken},
+    remote_session::{FrameData, RemoteDesk, RemoteFrame, RemotePhase, RemoteStatus, RemoteToken},
     wire::{
         MAX_REMOTE_DIMENSION, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, MouseButton, RemoteInput,
         RemoteKey, RemoteResolution, ScreenPoint,
@@ -30,10 +30,51 @@ pub struct Viewer {
     last_send: Option<Instant>,
     resolution_popup_open: bool,
     resolution_error: Option<String>,
+    read_only: bool,
+    actual_size: bool,
+    pan: egui::Vec2,
+    traffic: Traffic,
+}
+
+#[derive(Default)]
+struct Traffic {
+    since: Option<Instant>,
+    updates: u32,
+    bytes: usize,
+    label: String,
+}
+
+impl Traffic {
+    fn tick(&mut self) {
+        let now = Instant::now();
+        let elapsed = now
+            .duration_since(*self.since.get_or_insert(now))
+            .as_secs_f32();
+        if elapsed >= 1.0 {
+            self.label = format!(
+                "{:.0} FPS · {:.2} Mbps",
+                self.updates as f32 / elapsed,
+                self.bytes as f32 * 8.0 / 1_000_000.0 / elapsed
+            );
+            self.updates = 0;
+            self.bytes = 0;
+            self.since = Some(now);
+        }
+    }
+}
+
+pub enum FileRequest {
+    Choose,
+    Dropped(std::path::PathBuf),
 }
 
 impl Viewer {
-    pub fn show(&mut self, ctx: &egui::Context, network: &Network, status: &RemoteStatus) {
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        network: &Network,
+        status: &RemoteStatus,
+    ) -> Option<FileRequest> {
         let opening = self.token != Some(status.token);
         if opening {
             let decoder = match Decoder::start(ctx.clone(), network.remote_capture(), status.token)
@@ -41,12 +82,13 @@ impl Viewer {
                 Ok(worker) => worker,
                 Err(error) => {
                     network.fail_remote(status.token, format!("无法启动画面解码：{error}"));
-                    return;
+                    return None;
                 }
             };
             *self = Self {
                 token: Some(status.token),
                 decoder: Some(decoder),
+                read_only: status.view_only,
                 ..Default::default()
             };
         }
@@ -54,20 +96,36 @@ impl Viewer {
             .decoder
             .as_ref()
             .and_then(|decoder| decoder.frame.lock().unwrap().take());
-        let displayed = decoded.map(|frame| {
-            let Some(color) = frame.color else {
-                return frame.sequence;
-            };
-            if let Some(texture) = &mut self.texture {
-                texture.set(color, egui::TextureOptions::LINEAR);
-            } else {
-                self.texture =
-                    Some(ctx.load_texture("remote-control", color, egui::TextureOptions::LINEAR));
+        let mut displayed = None;
+        if let Some(frame) = decoded {
+            self.traffic.bytes += frame.bytes;
+            if let Some(color) = frame.color {
+                self.traffic.updates += 1;
+                if let Some(origin) = frame.origin {
+                    let Some(texture) = self.texture.as_mut().filter(|texture| {
+                        let [width, height] = texture.size();
+                        origin[0] + color.size[0] <= width && origin[1] + color.size[1] <= height
+                    }) else {
+                        network.fail_remote(status.token, "局部更新超出画面范围".into());
+                        return None;
+                    };
+                    texture.set_partial(origin, color, egui::TextureOptions::LINEAR);
+                } else if let Some(texture) = &mut self.texture {
+                    texture.set(color, egui::TextureOptions::LINEAR);
+                } else {
+                    self.texture = Some(ctx.load_texture(
+                        "remote-control",
+                        color,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
             }
-            frame.sequence
-        });
+            displayed = Some(frame.sequence);
+        }
+        self.traffic.tick();
 
         let mut events = Vec::new();
+        let mut file_request = None;
         let mut resolution = status.resolution;
         let view = viewer_window(&status.peer, opening);
         let end = ctx.show_viewport_immediate(
@@ -80,6 +138,14 @@ impl Viewer {
                     return true;
                 }
                 let mut end = false;
+                file_request = ctx.input(|input| {
+                    input
+                        .raw
+                        .dropped_files
+                        .iter()
+                        .find_map(|file| file.path.clone())
+                        .map(FileRequest::Dropped)
+                });
                 let mut resolution_menu_used = self.resolution_popup_open;
                 let (fullscreen, maximized) = ctx.input(|input| {
                     let viewport = input.viewport();
@@ -90,18 +156,37 @@ impl Viewer {
                 });
                 egui::TopBottomPanel::top("remote-control-toolbar").show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.strong(&status.peer);
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&status.peer).strong()).truncate(),
+                        );
                         ui.separator();
                         ui.label(if self.texture.is_none() {
                             "正在等待画面…"
+                        } else if status.view_only {
+                            "对方仅允许查看"
+                        } else if self.read_only {
+                            "仅查看"
                         } else if self.input_enabled {
                             "键鼠控制中"
                         } else {
                             "点击画面开始控制"
                         });
-                        if let Some(texture) = &self.texture {
-                            let [width, height] = texture.size();
-                            ui.label(format!("{width} × {height}"));
+                        if !status.view_only
+                            && ui.selectable_label(self.read_only, "只读").clicked()
+                        {
+                            self.read_only = !self.read_only;
+                            self.release(&mut events);
+                        }
+                        if ui.button("发送文件…").clicked() {
+                            file_request = Some(FileRequest::Choose);
+                        }
+                        if ui
+                            .selectable_label(self.actual_size, "1:1")
+                            .on_hover_text("按原始像素显示，拖动滚动条浏览")
+                            .clicked()
+                        {
+                            self.actual_size = !self.actual_size;
+                            self.pan = egui::Vec2::ZERO;
                         }
                         if let Some(resolution) = &mut resolution {
                             let response = egui::ComboBox::from_id_salt("remote-resolution")
@@ -138,6 +223,20 @@ impl Viewer {
                         }
                         end = ui.button("结束会话").clicked();
                     });
+                    if let Some(texture) = &self.texture {
+                        let [width, height] = texture.size();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.weak(format!("{width} × {height}"));
+                            if !self.traffic.label.is_empty() {
+                                ui.weak(&self.traffic.label).on_hover_text(
+                                    "每秒显示的画面更新次数和图像数据量。静止时更新率会下降。",
+                                );
+                            }
+                            if self.actual_size {
+                                ui.weak("原始像素");
+                            }
+                        });
+                    }
                     if let Some(error) = &self.resolution_error {
                         ui.label(format!("无法切换分辨率：{error}"));
                     }
@@ -153,30 +252,31 @@ impl Viewer {
                     .frame(egui::Frame::NONE.fill(Color32::BLACK))
                     .show(ctx, |ui| {
                         if let Some(texture) = &self.texture {
-                            let area = ui.max_rect();
                             let size = texture.size_vec2();
-                            let scale = (area.width() / size.x).min(area.height() / size.y);
-                            let rect = Rect::from_center_size(area.center(), size * scale);
-                            ui.painter().image(
-                                texture.id(),
+                            let texture_id = texture.id();
+                            let (area, rect) =
+                                desktop_rect(ui, size, self.actual_size, &mut self.pan);
+                            let painter = ui.painter().with_clip_rect(area);
+                            painter.image(
+                                texture_id,
                                 rect,
                                 Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
                                 Color32::WHITE,
                             );
-                            if resolution_menu_used {
+                            if resolution_menu_used || self.read_only || file_request.is_some() {
                                 self.release(&mut events);
                             } else {
-                                self.collect_input(ctx, rect, &mut events);
+                                self.collect_input(ctx, rect, area, &mut events);
                             }
                             let local_cursor_in_frame = ctx.input(|input| {
                                 input
                                     .pointer
                                     .hover_pos()
-                                    .is_some_and(|pos| rect.contains(pos))
+                                    .is_some_and(|pos| area.contains(pos) && rect.contains(pos))
                             });
                             if status.clear {
                                 if !local_cursor_in_frame && let Some(cursor) = status.cursor {
-                                    paint_cursor(ui.painter(), rect, cursor);
+                                    paint_cursor(&painter, rect, cursor);
                                 }
                             } else if local_cursor_in_frame {
                                 ctx.set_cursor_icon(egui::CursorIcon::None);
@@ -185,12 +285,15 @@ impl Viewer {
                             ui.centered_and_justified(|ui| ui.label("正在等待对方的共享画面"));
                         }
                     });
+                if file_request.is_some() && fullscreen {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                }
                 end
             },
         );
         if end {
             network.end_remote(status.token);
-            return;
+            return None;
         }
         if let Some(resolution) = resolution.filter(|value| Some(*value) != status.resolution) {
             self.resolution_error = network
@@ -217,6 +320,7 @@ impl Viewer {
         {
             self.last_send = Some(Instant::now());
         }
+        file_request
     }
 
     fn release(&mut self, out: &mut Vec<RemoteInput>) {
@@ -239,7 +343,14 @@ impl Viewer {
         }
     }
 
-    fn collect_input(&mut self, ctx: &egui::Context, rect: Rect, out: &mut Vec<RemoteInput>) {
+    fn collect_input(
+        &mut self,
+        ctx: &egui::Context,
+        rect: Rect,
+        area: Rect,
+        out: &mut Vec<RemoteInput>,
+    ) {
+        let visible = area.intersect(rect);
         ctx.input(|input| {
             if !input.focused || input.viewport().minimized == Some(true) || !rect.is_positive() {
                 self.release(out);
@@ -250,7 +361,8 @@ impl Viewer {
                 match *event {
                     Event::PointerMoved(pos) => {
                         pointer = Some(pos);
-                        if self.input_enabled && (rect.contains(pos) || !self.buttons.is_empty()) {
+                        if self.input_enabled && (visible.contains(pos) || !self.buttons.is_empty())
+                        {
                             let movement = RemoteInput::Move(point(rect, pos));
                             if let Some(last @ RemoteInput::Move(_)) = out.last_mut() {
                                 *last = movement;
@@ -266,7 +378,7 @@ impl Viewer {
                         modifiers,
                     } => {
                         pointer = Some(pos);
-                        if pressed && !rect.contains(pos) {
+                        if pressed && !visible.contains(pos) {
                             self.release(out);
                             continue;
                         }
@@ -290,7 +402,7 @@ impl Viewer {
                         delta,
                         modifiers,
                     } if self.input_enabled => {
-                        if let Some(pos) = pointer.filter(|pos| rect.contains(*pos)) {
+                        if let Some(pos) = pointer.filter(|pos| visible.contains(*pos)) {
                             self.send_modifiers(modifiers, out);
                             let scale = match unit {
                                 egui::MouseWheelUnit::Point => 3.0,
@@ -342,6 +454,34 @@ impl Viewer {
             }
         });
     }
+}
+
+fn desktop_rect(
+    ui: &mut egui::Ui,
+    pixels: egui::Vec2,
+    actual_size: bool,
+    pan: &mut egui::Vec2,
+) -> (Rect, Rect) {
+    let area = ui.available_rect_before_wrap();
+    if !actual_size || !area.is_positive() {
+        let scale = (area.size() / pixels).min_elem().max(0.0);
+        return (area, Rect::from_center_size(area.center(), pixels * scale));
+    }
+    let density = ui.ctx().pixels_per_point();
+    let size = pixels / density;
+    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+    let scroll = egui::ScrollArea::both()
+        .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR)
+        .scroll_offset(*pan)
+        .min_scrolled_height(0.0)
+        .auto_shrink([false, false])
+        .show(ui, |ui| ui.set_min_size(size));
+    let area = scroll.inner_rect.intersect(area);
+    let overflow = (size - area.size()).max(egui::Vec2::ZERO);
+    *pan = scroll.state.offset.clamp(egui::Vec2::ZERO, overflow);
+    let offset = (area.size() - size).max(egui::Vec2::ZERO) * 0.5 - *pan;
+    let origin = ((area.min.to_vec2() + offset) * density).round() / density;
+    (area, Rect::from_min_size(origin.to_pos2(), size))
 }
 
 fn viewer_window(peer: &str, opening: bool) -> ViewportBuilder {
@@ -396,6 +536,43 @@ mod window_tests {
     use super::*;
 
     #[test]
+    fn native_pixels_and_pointer_follow_pan_at_high_dpi() {
+        let ctx = egui::Context::default();
+        let mut pan = vec2(120.0, 50.0);
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .entry(ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(2.0);
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let (area, rect) = desktop_rect(ui, vec2(1920.0, 1080.0), true, &mut pan);
+                assert_eq!(rect.size(), vec2(960.0, 540.0));
+                assert_eq!(area.min - rect.min, vec2(120.0, 50.0));
+                assert_eq!(point(rect, area.min + vec2(120.0, 85.0)), [16384, 16384]);
+            });
+        });
+    }
+
+    #[test]
+    fn identical_regions_at_different_origins_are_both_decoded() -> anyhow::Result<()> {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(4, 8).write_to(&mut png, image::ImageFormat::Png)?;
+        let region = |origin| RemoteFrame {
+            image: FrameData::Region(origin, png.get_ref().clone()),
+            sequence: Some(2),
+        };
+        let decoded = DecodedFrame::decode(&region([8, 0]), Some(&region([0, 0])))?;
+        assert_eq!(decoded.origin, Some([8, 0]));
+        assert_eq!(decoded.color.unwrap().size, [4, 8]);
+        Ok(())
+    }
+
+    #[test]
     fn viewer_sets_an_initial_size_and_then_leaves_sizing_to_the_window_manager() {
         let mut initial = viewer_window("peer", true);
         assert_eq!(initial.inner_size, Some(vec2(980.0, 660.0)));
@@ -425,6 +602,50 @@ struct Decoder {
 struct DecodedFrame {
     color: Option<egui::ColorImage>,
     sequence: Option<u64>,
+    origin: Option<[usize; 2]>,
+    bytes: usize,
+}
+
+impl DecodedFrame {
+    fn decode(frame: &RemoteFrame, previous: Option<&RemoteFrame>) -> anyhow::Result<Self> {
+        let (format, origin) = match &frame.image {
+            FrameData::Full(_) => (image::ImageFormat::Jpeg, None),
+            FrameData::Region(origin, png) => {
+                let format = image::ImageFormat::Png;
+                let (width, height) =
+                    image::ImageReader::with_format(std::io::Cursor::new(png), format)
+                        .into_dimensions()?;
+                anyhow::ensure!(
+                    width > 0
+                        && height > 0
+                        && width <= MAX_REMOTE_DIMENSION
+                        && height <= MAX_REMOTE_DIMENSION
+                        && width * height <= crate::wire::MAX_REGION_PIXELS,
+                    "局部画面尺寸无效"
+                );
+                (format, Some(origin.map(usize::from)))
+            }
+        };
+        let repeated = origin.is_none()
+            && previous.is_some_and(|last| {
+                matches!(last.image, FrameData::Full(_)) && last.as_ref() == frame.as_ref()
+            });
+        let color = if repeated {
+            None
+        } else {
+            let decoded = crate::clipboard::decode(frame.as_ref(), format, MAX_REMOTE_DIMENSION)?;
+            Some(egui::ColorImage::from_rgba_unmultiplied(
+                [decoded.width() as usize, decoded.height() as usize],
+                &decoded,
+            ))
+        };
+        Ok(Self {
+            color,
+            sequence: frame.sequence,
+            origin,
+            bytes: frame.as_ref().len(),
+        })
+    }
 }
 
 impl Decoder {
@@ -448,29 +669,21 @@ impl Decoder {
                     while !stop.load(Ordering::Acquire) {
                         let pending = desk.lock().unwrap().frame(token);
                         if let Some(frame) = pending {
-                            let color = if previous
-                                .as_ref()
-                                .is_some_and(|previous| previous.as_ref() == frame.as_ref())
-                            {
-                                None
-                            } else if let Ok(decoded) = crate::clipboard::decode(
-                                frame.as_ref(),
-                                image::ImageFormat::Jpeg,
-                                MAX_REMOTE_DIMENSION,
-                            ) {
-                                Some(egui::ColorImage::from_rgba_unmultiplied(
-                                    [decoded.width() as usize, decoded.height() as usize],
-                                    &decoded,
-                                ))
-                            } else {
-                                continue;
+                            let decoded = match DecodedFrame::decode(&frame, previous.as_ref()) {
+                                Ok(decoded) => decoded,
+                                Err(error) => {
+                                    desk.lock().unwrap().end(
+                                        token,
+                                        &format!("画面解码失败：{error:#}"),
+                                        true,
+                                    );
+                                    ctx.request_repaint_of(ViewportId::ROOT);
+                                    break;
+                                }
                             };
                             let mut output = output.lock().unwrap();
-                            if color.is_some() || output.is_none() {
-                                *output = Some(DecodedFrame {
-                                    color,
-                                    sequence: frame.sequence,
-                                });
+                            if decoded.color.is_some() || output.is_none() {
+                                *output = Some(decoded);
                             }
                             previous = Some(frame);
                             drop(output);
@@ -512,7 +725,7 @@ fn paint_cursor(painter: &egui::Painter, rect: Rect, [x, y]: ScreenPoint) {
 }
 
 pub enum ShareAction {
-    Allow,
+    Allow { view_only: bool },
     End,
 }
 
@@ -527,7 +740,7 @@ pub fn share_window(
         .with_title("EryFlow · 远程桌面")
         .with_window_level(WindowLevel::AlwaysOnTop)
         .with_resizable(false)
-        .with_inner_size([440.0, 192.0]);
+        .with_inner_size([470.0, if incoming { 212.0 } else { 132.0 }]);
     ctx.show_viewport_immediate(
         ViewportId::from_hash_of(("remote-control-consent", status.token)),
         view,
@@ -542,11 +755,15 @@ pub fn share_window(
                 ui.spacing_mut().item_spacing = vec2(8.0, 9.0);
                 ui.strong(if incoming {
                     format!("{} 请求控制这台电脑", status.peer)
+                } else if status.view_only {
+                    format!("{} 正在查看这台电脑", status.peer)
                 } else {
                     format!("{} 正在控制这台电脑", status.peer)
                 });
                 ui.label(if incoming {
-                    "同意后，对方可查看所选显示器并操作本机键鼠。"
+                    "允许控制后，对方可查看所选显示器并操作本机键鼠。"
+                } else if status.view_only {
+                    "本次远程桌面仅允许查看。"
                 } else {
                     "正在共享所选显示器。你可以随时结束会话。"
                 });
@@ -558,11 +775,19 @@ pub fn share_window(
                 }
                 ui.horizontal(|ui| {
                     if incoming
+                        && status.updates
+                        && ui
+                            .add_enabled(display.is_some(), egui::Button::new("仅允许查看"))
+                            .clicked()
+                    {
+                        action = Some(ShareAction::Allow { view_only: true });
+                    }
+                    if incoming
                         && ui
                             .add_enabled(display.is_some(), egui::Button::new("允许本次控制"))
                             .clicked()
                     {
-                        action = Some(ShareAction::Allow);
+                        action = Some(ShareAction::Allow { view_only: false });
                     }
                     if ui
                         .button(if incoming { "拒绝" } else { "结束共享" })

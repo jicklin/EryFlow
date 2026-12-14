@@ -150,6 +150,7 @@ struct PeerHello {
     remote_clear: bool,
     remote_frame_ack: bool,
     remote_resolution: bool,
+    remote_updates: bool,
 }
 
 pub struct ClientConnection {
@@ -918,6 +919,7 @@ impl Session {
                     remote_clear: supported,
                     remote_frame_ack: supported,
                     remote_resolution: supported,
+                    remote_updates: supported,
                 },
             )
             .await?;
@@ -934,12 +936,14 @@ impl Session {
                     remote_clear,
                     remote_frame_ack,
                     remote_resolution,
+                    remote_updates,
                 } if !name.is_empty() && name.len() <= 63 => Ok(PeerHello {
                     name,
                     latency_probe,
                     remote_desktop: supported && remote_desktop,
                     remote_clear: supported && remote_clear,
                     remote_frame_ack: supported && remote_clear && remote_frame_ack,
+                    remote_updates: supported && remote_clear && remote_frame_ack && remote_updates,
                     remote_resolution: supported
                         && remote_clear
                         && remote_frame_ack
@@ -979,6 +983,7 @@ impl Session {
             remote_clear,
             remote_frame_ack,
             remote_resolution,
+            remote_updates,
         } = hello;
         let host = self.settings.role == Role::Server;
         let connected_at = Instant::now();
@@ -1014,6 +1019,7 @@ impl Session {
             clear: remote_clear,
             frame_ack: remote_frame_ack,
             resolution: remote_resolution,
+            updates: remote_updates,
             ack: remote_ack,
             cursor: remote_cursor,
         });

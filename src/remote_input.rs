@@ -5,7 +5,7 @@ use crate::wire::{
 use anyhow::{Result, ensure};
 use std::collections::BTreeSet;
 
-pub fn check_permission() -> Result<()> {
+pub fn check_permission(_view_only: bool) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         use core_graphics::access::ScreenCaptureAccess;
@@ -14,6 +14,9 @@ pub fn check_permission() -> Result<()> {
             access.preflight() || access.request(),
             "请为 EryFlow 授予屏幕与系统音频录制权限后重试"
         );
+        if _view_only {
+            return Ok(());
+        }
         #[link(name = "CoreGraphics", kind = "framework")]
         unsafe extern "C" {
             fn CGPreflightPostEventAccess() -> bool;

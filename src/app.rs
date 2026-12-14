@@ -165,6 +165,18 @@ struct Active {
     media: Arc<Media>,
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+struct FilePicker {
+    pending: std::pin::Pin<Box<dyn Future<Output = Option<rfd::FileHandle>>>>,
+    destination: PickerDestination,
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+enum PickerDestination {
+    Source { peer: String, previous: String },
+    Folder { peer: String, id: u64 },
+}
+
 struct App {
     clipboard_previews: crate::clip_preview::Previews,
     #[cfg(any(windows, target_os = "macos"))]
@@ -195,6 +207,8 @@ struct App {
     file_target: String,
     file_source: String,
     file_folder: String,
+    #[cfg(any(windows, target_os = "macos"))]
+    file_picker: Option<FilePicker>,
     folder_offer: Option<(String, u64)>,
     _lock: File,
     directory: PathBuf,
@@ -392,6 +406,8 @@ impl App {
             file_target: String::new(),
             file_source: String::new(),
             file_folder: String::new(),
+            #[cfg(any(windows, target_os = "macos"))]
+            file_picker: None,
             folder_offer: None,
             _lock: lock,
             directory,
@@ -799,6 +815,32 @@ impl App {
     }
 
     fn tick(&mut self, ctx: &Gui) {
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(picker) = &mut self.file_picker {
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            if let std::task::Poll::Ready(result) = picker.pending.as_mut().poll(&mut context) {
+                if let Some(file) = result {
+                    let path = file.path().display().to_string();
+                    match &picker.destination {
+                        PickerDestination::Source { peer, previous }
+                            if peer == &self.file_target && previous == &self.file_source =>
+                        {
+                            self.file_source = path
+                        }
+                        PickerDestination::Folder { peer, id }
+                            if self
+                                .folder_offer
+                                .as_ref()
+                                .is_some_and(|(name, offer)| name == peer && offer == id) =>
+                        {
+                            self.file_folder = path
+                        }
+                        _ => {}
+                    }
+                }
+                self.file_picker = None;
+            }
+        }
         if self
             .audio_capture
             .as_ref()
@@ -1269,6 +1311,20 @@ impl App {
         self.report(message);
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
+    fn choose_file(&mut self) {
+        if self.file_picker.is_none() {
+            let dialog = rfd::AsyncFileDialog::new().set_title("选择要发送的文件");
+            self.file_picker = Some(FilePicker {
+                pending: Box::pin(dialog.pick_file()),
+                destination: PickerDestination::Source {
+                    peer: self.file_target.clone(),
+                    previous: self.file_source.clone(),
+                },
+            });
+        }
+    }
+
     fn file_composer(&mut self, ui: &mut egui::Ui) {
         use crate::transfer::Command;
         let Some(active) = &self.active else {
@@ -1313,17 +1369,17 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 #[cfg(any(windows, target_os = "macos"))]
                 if ui
-                    .button(if self.file_source.is_empty() {
-                        "选择文件…"
-                    } else {
-                        "更换文件…"
-                    })
+                    .add_enabled(
+                        self.file_picker.is_none(),
+                        egui::Button::new(if self.file_source.is_empty() {
+                            "选择文件…"
+                        } else {
+                            "更换文件…"
+                        }),
+                    )
                     .clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .set_title("选择要发送的文件")
-                        .pick_file()
                 {
-                    self.file_source = path.display().to_string();
+                    self.choose_file();
                 }
                 if !self.file_source.is_empty() && ui.small_button("移除选择").clicked() {
                     self.file_source.clear();
@@ -1406,12 +1462,18 @@ impl App {
         ui.horizontal(|ui| {
             ui.text_edit_singleline(&mut self.file_folder);
             #[cfg(any(windows, target_os = "macos"))]
-            if ui.button("选择目录…").clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_title("选择接收目录")
-                    .pick_folder()
+            if ui
+                .add_enabled(self.file_picker.is_none(), egui::Button::new("选择目录…"))
+                .clicked()
             {
-                self.file_folder = path.display().to_string();
+                let dialog = rfd::AsyncFileDialog::new().set_title("选择接收目录");
+                self.file_picker = Some(FilePicker {
+                    pending: Box::pin(dialog.pick_folder()),
+                    destination: PickerDestination::Folder {
+                        peer: view.peer.clone(),
+                        id: view.id,
+                    },
+                });
             }
         });
         let mut action = None;
@@ -1519,6 +1581,9 @@ impl App {
                     RemotePhase::Incoming => {
                         format!("{} 请求控制本机，请在确认窗口处理。", status.peer)
                     }
+                    RemotePhase::Sharing if status.view_only => {
+                        format!("{} 正在查看本机。", status.peer)
+                    }
                     RemotePhase::Sharing => format!("{} 正在控制本机。", status.peer),
                     RemotePhase::Viewing => format!("已打开 {} 的远程桌面。", status.peer),
                 });
@@ -1602,22 +1667,52 @@ impl App {
             .filter(|(token, _)| *token == status.token)
             .map(|(_, text)| text.as_str());
         match status.phase {
-            RemotePhase::Viewing => self.remote_viewer.show(ctx, network, &status),
+            RemotePhase::Viewing => {
+                if let Some(request) = self.remote_viewer.show(ctx, network, &status) {
+                    let choose = matches!(request, remote_view::FileRequest::Choose);
+                    self.file_source = match request {
+                        remote_view::FileRequest::Choose => String::new(),
+                        remote_view::FileRequest::Dropped(path) => path.display().to_string(),
+                    };
+                    self.file_target.clone_from(&status.peer);
+                    self.page = Page::Files;
+                    let transfer = network.files.view();
+                    #[cfg(any(windows, target_os = "macos"))]
+                    if let Some(tray) = &self.tray {
+                        tray.show_root(ctx);
+                    }
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    #[cfg(any(windows, target_os = "macos"))]
+                    if choose && !transfer.active && !transfer.pending {
+                        self.choose_file();
+                    }
+                }
+            }
             RemotePhase::Incoming | RemotePhase::Sharing => match remote_view::share_window(
                 ctx,
                 &status,
                 display.map(|display| display.label.as_str()),
                 permission_error,
             ) {
-                Some(ShareAction::Allow) if status.phase == RemotePhase::Incoming => {
-                    if let Err(error) = crate::remote_input::check_permission() {
+                Some(ShareAction::Allow { view_only }) if status.phase == RemotePhase::Incoming => {
+                    if let Err(error) = crate::remote_input::check_permission(view_only) {
                         self.remote_permission_error = Some((status.token, error.to_string()));
                         return;
                     }
                     self.remote_permission_error = None;
                     let result = (|| {
                         let display_id = display.context("找不到所选显示器，请刷新显示器列表")?.id;
-                        network.respond_remote(status.token, true)?;
+                        if view_only {
+                            network
+                                .remote_capture()
+                                .lock()
+                                .unwrap()
+                                .allow_view_only(status.token)?;
+                        } else {
+                            network.respond_remote(status.token, true)?;
+                        }
                         ScreenCapture::start_remote(
                             network.remote_capture(),
                             status.token,
@@ -1822,6 +1917,24 @@ impl App {
                 if ui.button(format!("向 {} 发送文件…", node.name)).clicked() {
                     self.file_target.clone_from(&node.name);
                     self.page = Page::Files;
+                }
+                if let Some(active) = &self.active
+                    && active
+                        .network
+                        .remote_targets()
+                        .iter()
+                        .any(|(name, supported)| *supported && name == &node.name)
+                    && ui
+                        .add_enabled(
+                            active.network.remote_status().is_none(),
+                            egui::Button::new("请求远程控制"),
+                        )
+                        .clicked()
+                {
+                    match active.network.request_remote(&node.name) {
+                        Ok(()) => self.page = Page::Remote,
+                        Err(error) => self.report(format!("无法请求远程桌面：{error:#}")),
+                    }
                 }
             }
             if let Some(device) = self

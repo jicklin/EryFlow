@@ -136,6 +136,16 @@ fn show(ctx: &Context, #[cfg(windows)] window: isize) {
 }
 
 impl Tray {
+    pub fn show_root(&self, ctx: &Context) {
+        #[cfg(target_os = "macos")]
+        self.hidden.store(false, Ordering::Release);
+        show(
+            ctx,
+            #[cfg(windows)]
+            self.root,
+        );
+    }
+
     pub fn new(creation: &eframe::CreationContext<'_>) -> Result<Self> {
         let ctx = &creation.egui_ctx;
         #[cfg(windows)]
