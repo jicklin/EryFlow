@@ -98,7 +98,6 @@ impl Viewer {
             .decoder
             .as_ref()
             .and_then(|decoder| decoder.frame.lock().unwrap().take());
-        let mut displayed = None;
         if let Some(frame) = decoded {
             self.traffic.bytes += frame.bytes;
             if let Some(color) = frame.color {
@@ -122,7 +121,11 @@ impl Viewer {
                     ));
                 }
             }
-            displayed = Some(frame.sequence);
+            network
+                .remote_capture()
+                .lock()
+                .unwrap()
+                .frame_displayed(status.token, frame.sequence);
         }
         self.traffic.tick();
 
@@ -353,13 +356,6 @@ impl Viewer {
                 .set_resolution(status.token, resolution)
                 .err()
                 .map(|error| error.to_string());
-        }
-        if let Some(sequence) = displayed {
-            network
-                .remote_capture()
-                .lock()
-                .unwrap()
-                .frame_displayed(status.token, sequence);
         }
         if self.texture.is_some()
             && (!events.is_empty()
@@ -888,7 +884,7 @@ pub fn share_window(
                             encode.as_millis(),
                             ack.as_millis()
                         ))
-                        .on_hover_text("回执耗时包括传输、对方解码显示和确认返回的时间");
+                        .on_hover_text("回执耗时包括传输、对方解码、提交画面和确认返回的时间");
                     }
                 });
             });

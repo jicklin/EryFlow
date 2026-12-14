@@ -129,6 +129,8 @@ pub struct Settings {
     pub share_screen: bool,
     pub capture_display: usize,
     pub remote_display: usize,
+    pub remote_virtual_display: bool,
+    pub remote_cover_builtin: bool,
     pub remote_auto_accept: BTreeMap<String, String>,
     pub mirror_display: usize,
     pub audio: bool,
@@ -172,6 +174,8 @@ impl Default for Settings {
             share_screen: false,
             capture_display: 1,
             remote_display: 1,
+            remote_virtual_display: false,
+            remote_cover_builtin: false,
             remote_auto_accept: BTreeMap::new(),
             mirror_display: 1,
             audio: false,
@@ -395,6 +399,26 @@ pub fn load_settings(path: &Path) -> Result<Settings> {
     settings.pet_reminders.clamp_minutes();
     settings.prune_remote_access();
     Ok(settings)
+}
+
+#[cfg(test)]
+#[test]
+fn remote_display_options_are_opt_in_and_independent() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("settings.json");
+    fs::write(&path, br#"{"remote_display":2}"#)?;
+    let mut settings = load_settings(&path)?;
+    assert!(!settings.remote_virtual_display && !settings.remote_cover_builtin);
+    for (cover, extended) in [(true, false), (false, true), (true, true)] {
+        settings.remote_cover_builtin = cover;
+        settings.remote_virtual_display = extended;
+        save(&path, &settings)?;
+        let restored = load_settings(&path)?;
+        assert_eq!(restored.remote_display, 2);
+        assert_eq!(restored.remote_cover_builtin, cover);
+        assert_eq!(restored.remote_virtual_display, extended);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1647,18 +1647,41 @@ impl App {
         ui.group(|ui| self.input_sharing_control(ui));
         ui.group(|ui| {
             let mut display = self.settings.remote_display;
-            display_selector(ui, "本机共享的显示器", &mut display, &self.displays);
-            if display != self.settings.remote_display {
+            let mut virtual_screen =
+                cfg!(target_os = "macos") && self.settings.remote_virtual_display;
+            let mut cover_builtin = cfg!(target_os = "macos") && self.settings.remote_cover_builtin;
+            if cfg!(target_os = "macos") {
+                ui.checkbox(
+                    &mut virtual_screen,
+                    "共享独立的 1920 × 1080 虚拟扩展屏（实验）",
+                );
+                ui.checkbox(&mut cover_builtin, "远程时遮住 Mac 内建屏幕");
+                ui.weak("下次共享生效。遮罩保留结束按钮，键鼠仍可操作桌面。扩展屏显示独立桌面。");
+            }
+            if !virtual_screen {
+                display_selector(ui, "本机共享的显示器", &mut display, &self.displays);
+            }
+            if display != self.settings.remote_display
+                || (cfg!(target_os = "macos")
+                    && (virtual_screen != self.settings.remote_virtual_display
+                        || cover_builtin != self.settings.remote_cover_builtin))
+            {
                 let mut persisted = self
                     .active
                     .as_ref()
                     .map_or_else(|| self.settings.clone(), |active| active.settings.clone());
                 persisted.remote_display = display;
+                persisted.remote_virtual_display = virtual_screen;
+                persisted.remote_cover_builtin = cover_builtin;
                 match config::save(&self.directory.join("settings.json"), &persisted) {
                     Ok(()) => {
                         self.settings.remote_display = display;
+                        self.settings.remote_virtual_display = virtual_screen;
+                        self.settings.remote_cover_builtin = cover_builtin;
                         if let Some(active) = &mut self.active {
                             active.settings.remote_display = display;
+                            active.settings.remote_virtual_display = virtual_screen;
+                            active.settings.remote_cover_builtin = cover_builtin;
                         }
                     }
                     Err(error) => self.report(format!("无法保存显示器设置：{error:#}")),
@@ -1768,9 +1791,31 @@ impl App {
             self.remote_permission_error = None;
             return;
         };
+        #[cfg(target_os = "macos")]
+        if let Some((token, capture)) = &self.remote_capture
+            && capture.local_stop_requested()
+        {
+            network.end_remote(*token);
+            self.remote_capture = None;
+            return;
+        }
+        let virtual_screen = cfg!(target_os = "macos") && active.settings.remote_virtual_display;
+        let cover = cfg!(target_os = "macos") && active.settings.remote_cover_builtin;
         let display = self
             .displays
             .get(active.settings.remote_display.saturating_sub(1));
+        let display_label = if virtual_screen {
+            Some("EryFlow 虚拟扩展屏 · 1920 × 1080")
+        } else {
+            display.map(|display| display.label.as_str())
+        }
+        .map(|label| {
+            if cover {
+                format!("{label} · 内建屏将显示遮罩")
+            } else {
+                label.to_owned()
+            }
+        });
         let permission_error = self
             .remote_permission_error
             .as_ref()
@@ -1801,7 +1846,7 @@ impl App {
                 }
             }
             RemotePhase::Incoming | RemotePhase::Sharing => {
-                let automatic = display.is_some()
+                let automatic = display_label.is_some()
                     && permission_error.is_none()
                     && network.auto_accepts(&active.settings, &status);
                 let action = if automatic {
@@ -1810,7 +1855,7 @@ impl App {
                     remote_view::share_window(
                         ctx,
                         &status,
-                        display.map(|display| display.label.as_str()),
+                        display_label.as_deref(),
                         permission_error,
                     )
                 };
@@ -1824,8 +1869,15 @@ impl App {
                         }
                         self.remote_permission_error = None;
                         let result = (|| {
-                            let display_id =
-                                display.context("找不到所选显示器，请刷新显示器列表")?.id;
+                            let display_id = if virtual_screen {
+                                None
+                            } else {
+                                Some(display.context("找不到所选显示器，请刷新显示器列表")?.id)
+                            };
+                            anyhow::ensure!(
+                                status.clear || !(cover || virtual_screen),
+                                "请更新控制端后再使用遮罩或虚拟屏"
+                            );
                             if view_only {
                                 network
                                     .remote_capture()
@@ -1839,6 +1891,7 @@ impl App {
                                 network.remote_capture(),
                                 status.token,
                                 display_id,
+                                cover,
                                 status.clear,
                             )
                         })();

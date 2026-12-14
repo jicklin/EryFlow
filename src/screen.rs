@@ -22,6 +22,8 @@ use tokio::sync::watch;
 pub struct ScreenCapture {
     stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
+    #[cfg(target_os = "macos")]
+    display_session: Option<mac_capture::DisplaySession>,
 }
 impl ScreenCapture {
     pub fn start(
@@ -81,16 +83,34 @@ impl ScreenCapture {
         Self {
             stop,
             worker: Some(worker),
+            #[cfg(target_os = "macos")]
+            display_session: None,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn local_stop_requested(&self) -> bool {
+        self.display_session
+            .as_ref()
+            .is_some_and(mac_capture::DisplaySession::stopped)
     }
 
     pub fn start_remote(
         desk: Arc<Mutex<RemoteDesk>>,
         token: RemoteToken,
-        display_id: u32,
+        display_id: Option<u32>,
+        cover: bool,
         clear: bool,
     ) -> anyhow::Result<Self> {
         use anyhow::Context;
+        #[cfg(target_os = "macos")]
+        let (display_session, target) = mac_capture::DisplaySession::open(display_id, cover)?;
+        #[cfg(target_os = "macos")]
+        let display_id = target.id;
+        #[cfg(not(target_os = "macos"))]
+        let display_id = display_id
+            .filter(|_| !cover)
+            .context("所选显示模式仅适用于 macOS")?;
         let stop = Arc::new(AtomicBool::new(false));
         let worker = std::thread::Builder::new()
             .name("remote-desktop-capture".into())
@@ -98,6 +118,17 @@ impl ScreenCapture {
                 let stop = stop.clone();
                 move || {
                     let get_monitor = || -> anyhow::Result<_> {
+                        #[cfg(target_os = "macos")]
+                        if target.extended {
+                            let deadline = Instant::now() + Duration::from_secs(2);
+                            while !target.available()
+                                && !stop.load(Ordering::Acquire)
+                                && Instant::now() < deadline
+                            {
+                                std::thread::sleep(Duration::from_millis(30));
+                            }
+                            anyhow::ensure!(target.available(), "虚拟屏未就绪或正在镜像其他显示器");
+                        }
                         let monitor = xcap::Monitor::all()?
                             .into_iter()
                             .find(|monitor| monitor.id().is_ok_and(|id| id == display_id))
@@ -153,8 +184,16 @@ impl ScreenCapture {
                             return;
                         }
                     };
-                    let result =
-                        stream_remote(&monitor, initial_bounds, &desk, token, &stop, clear);
+                    let result = stream_remote(
+                        &monitor,
+                        initial_bounds,
+                        &desk,
+                        token,
+                        &stop,
+                        clear,
+                        #[cfg(target_os = "macos")]
+                        target,
+                    );
                     if let Err(error) = result {
                         desk.lock()
                             .unwrap()
@@ -167,6 +206,8 @@ impl ScreenCapture {
         Ok(Self {
             stop,
             worker: Some(worker),
+            #[cfg(target_os = "macos")]
+            display_session: Some(display_session),
         })
     }
 }
@@ -175,6 +216,53 @@ type Bounds = (i32, i32, u32, u32);
 
 #[cfg(windows)]
 mod windows_capture;
+
+#[cfg(target_os = "macos")]
+mod mac_capture;
+
+#[cfg(any(target_os = "macos", test))]
+fn unpack_bgra(
+    bytes: &[u8],
+    stride: usize,
+    (width, height): (u32, u32),
+) -> anyhow::Result<RgbaImage> {
+    let row_bytes = width as usize * 4;
+    anyhow::ensure!(
+        row_bytes > 0
+            && height > 0
+            && stride >= row_bytes
+            && bytes.len() / stride >= height as usize,
+        "屏幕帧数据不完整"
+    );
+    let mut image = RgbaImage::new(width, height);
+    for (source, target) in bytes
+        .chunks_exact(stride)
+        .zip(image.chunks_exact_mut(row_bytes))
+    {
+        for (bgra, rgba) in source
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(target.as_chunks_mut::<4>().0)
+        {
+            *rgba = [bgra[2], bgra[1], bgra[0], 255];
+        }
+    }
+    Ok(image)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn pause_frame() -> anyhow::Result<Arc<ClearFrame>> {
+    let mut picture = RgbaImage::from_pixel(320, 180, image::Rgba([22, 28, 39, 255]));
+    for row in 66..114 {
+        for column in (142..154).chain(166..178) {
+            picture.put_pixel(column, row, image::Rgba([210, 222, 238, 255]));
+        }
+    }
+    Ok(Arc::new(ClearFrame {
+        jpeg: encode_desktop(&picture, 85)?,
+    }))
+}
 
 enum Prepared {
     Full(FrameCache),
@@ -190,6 +278,7 @@ fn stream_remote(
     token: RemoteToken,
     stop: &AtomicBool,
     clear: bool,
+    #[cfg(target_os = "macos")] target: mac_capture::Target,
 ) -> anyhow::Result<()> {
     let period = Duration::from_millis(if clear { 33 } else { 55 });
     let refresh = Duration::from_secs(2);
@@ -202,6 +291,21 @@ fn stream_remote(
     let mut last_sent = Instant::now();
     let mut measured = Instant::now();
     let mut retry_quality = Instant::now();
+    #[cfg(target_os = "macos")]
+    let mut native = if clear {
+        let Some(initial) = desk.lock().unwrap().prepare_resolution(token) else {
+            return Ok(());
+        };
+        match mac_capture::Capture::start(monitor, bounds, initial, target) {
+            Ok(stream) => Some(stream),
+            Err(error) if target.requires_stream() => return Err(error),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    #[cfg(target_os = "macos")]
+    let mut paused = false;
     #[cfg(windows)]
     let mut native = if clear {
         windows_capture::Capture::new(monitor.id()?, bounds)
@@ -220,21 +324,65 @@ fn stream_remote(
                 Ok(monitor.capture_image()?)
             };
             #[cfg(windows)]
-            let image = match &mut native {
+            let image = Some(match &mut native {
                 Some(capture) => capture.read()?,
                 None => fallback()?,
+            });
+            #[cfg(target_os = "macos")]
+            let image = if let Some(capture) = &mut native {
+                anyhow::ensure!(
+                    target.available() && monitor_bounds(monitor)? == bounds,
+                    "显示器位置、模式或大小已更改"
+                );
+                let next = capture.read(resolution)?;
+                if capture.paused() {
+                    let mut session = desk.lock().unwrap();
+                    session.pause_input(token);
+                    cached = None;
+                    if (!paused || last_sent.elapsed() >= refresh) && session.ready_for_frame(token)
+                    {
+                        session.send_clear_frame(token, pause_frame()?);
+                        last_sent = Instant::now();
+                    } else if !paused {
+                        last_sent = Instant::now() - refresh;
+                    }
+                    paused = true;
+                    drop(session);
+                    std::thread::park_timeout(Duration::from_millis(40));
+                    continue;
+                }
+                if capture.first_frame_overdue() {
+                    anyhow::ensure!(
+                        !target.requires_stream(),
+                        "未收到所选屏幕的画面，请重新连接"
+                    );
+                    native = None;
+                    Some(fallback()?)
+                } else if next.is_none()
+                    && cached
+                        .as_ref()
+                        .is_none_or(|frame| frame.resolution != resolution)
+                {
+                    std::thread::park_timeout(Duration::from_millis(20));
+                    continue;
+                } else {
+                    next
+                }
+            } else {
+                Some(fallback()?)
             };
-            #[cfg(not(windows))]
-            let image = fallback()?;
+            #[cfg(not(any(windows, target_os = "macos")))]
+            let image = Some(fallback()?);
             let captured = Instant::now();
             let prepared = if let Some(previous) = &mut cached
                 && resolution == previous.resolution
-                && image == previous.image
+                && image.as_ref().is_none_or(|frame| frame == &previous.image)
             {
                 if updates && previous.refine && last_sent.elapsed() >= Duration::from_millis(550) {
                     previous.refine = false;
                     if previous.candidate > 0 {
-                        let mut restored = FrameCache::encode(image, resolution, 0)?;
+                        let source = image.unwrap_or_else(|| previous.image.clone());
+                        let mut restored = FrameCache::encode(source, resolution, 0)?;
                         if restored.candidate < previous.candidate {
                             restored.refine = resolution != RemoteResolution::Smooth;
                             Some(Prepared::Full(restored))
@@ -249,22 +397,28 @@ fn stream_remote(
                 } else {
                     None
                 }
-            } else if updates
-                && let Some(previous) = &mut cached
-                && previous.resolution == resolution
-                && let Some((origin, png)) = previous.region(&image)?
-            {
-                Some(Prepared::Region(origin, png, image))
-            } else {
-                let first = cached
-                    .as_ref()
-                    .filter(|previous| previous.resolution == resolution && start < retry_quality)
-                    .map_or(0, |previous| previous.candidate);
-                let cache = FrameCache::encode(image, resolution, first)?;
-                if first == 0 || cache.candidate > first {
-                    retry_quality = start + Duration::from_secs(1);
+            } else if let Some(image) = image {
+                if updates
+                    && let Some(previous) = &cached
+                    && previous.resolution == resolution
+                    && let Some((origin, png)) = previous.region(&image)?
+                {
+                    Some(Prepared::Region(origin, png, image))
+                } else {
+                    let first = cached
+                        .as_ref()
+                        .filter(|previous| {
+                            previous.resolution == resolution && start < retry_quality
+                        })
+                        .map_or(0, |previous| previous.candidate);
+                    let cache = FrameCache::encode(image, resolution, first)?;
+                    if first == 0 || cache.candidate > first {
+                        retry_quality = start + Duration::from_secs(1);
+                    }
+                    Some(Prepared::Full(cache))
                 }
-                Some(Prepared::Full(cache))
+            } else {
+                None
             };
             if let Some(prepared) = prepared {
                 let encoded = Instant::now();
@@ -280,8 +434,14 @@ fn stream_remote(
                 if stop.load(Ordering::Acquire) || session.capture() != Some(token) {
                     break;
                 }
+                #[cfg(target_os = "macos")]
+                let superseded = native
+                    .as_ref()
+                    .is_none_or(mac_capture::Capture::has_pending);
+                #[cfg(not(target_os = "macos"))]
+                let superseded = true;
                 if session.capture_resolution(token) != Some(resolution)
-                    || encoded.elapsed() > Duration::from_millis(100)
+                    || (superseded && encoded.elapsed() > Duration::from_millis(100))
                 {
                     continue;
                 }
@@ -292,6 +452,12 @@ fn stream_remote(
                     measured = Instant::now();
                 }
                 match prepared {
+                    #[cfg(target_os = "macos")]
+                    Prepared::Full(cache) if paused => {
+                        session.resume_with_frame(token, cache.frame.clone());
+                        cached = Some(cache);
+                        paused = false;
+                    }
                     Prepared::Full(cache) => {
                         session.send_clear_frame(token, cache.frame.clone());
                         cached = Some(cache);
@@ -313,6 +479,16 @@ fn stream_remote(
             let frame = jpeg_at(monitor.capture_image()?, screen_point(bounds))?;
             anyhow::ensure!(frame.len() <= MAX_SCREEN, "画面超过大小限制");
             desk.lock().unwrap().send_frame(token, frame);
+        }
+        #[cfg(target_os = "macos")]
+        if native.is_some() {
+            if !native
+                .as_ref()
+                .is_some_and(mac_capture::Capture::has_pending)
+            {
+                std::thread::park_timeout(Duration::from_millis(40));
+            }
+            continue;
         }
         std::thread::sleep(period.saturating_sub(start.elapsed()));
     }
@@ -437,6 +613,21 @@ fn encode_desktop(image: &RgbaImage, quality: u8) -> anyhow::Result<Vec<u8>> {
     Ok(jpeg)
 }
 
+fn fit_size((width, height): (u32, u32), long: u32, short: u32) -> (u32, u32) {
+    let (max_width, max_height) = if width >= height {
+        (long, short)
+    } else {
+        (short, long)
+    };
+    let scale = (f64::from(max_width) / f64::from(width))
+        .min(f64::from(max_height) / f64::from(height))
+        .min(1.0);
+    (
+        ((f64::from(width) * scale).round() as u32).max(1),
+        ((f64::from(height) * scale).round() as u32).max(1),
+    )
+}
+
 impl FrameCache {
     fn encode(
         image: RgbaImage,
@@ -447,18 +638,7 @@ impl FrameCache {
         let (width, height) = image.dimensions();
         anyhow::ensure!(width > 0 && height > 0, "屏幕画面为空");
         for (candidate, &(long, short, quality)) in candidates.iter().enumerate().skip(first) {
-            let (max_width, max_height) = if width >= height {
-                (long, short)
-            } else {
-                (short, long)
-            };
-            let scale = (f64::from(max_width) / f64::from(width))
-                .min(f64::from(max_height) / f64::from(height))
-                .min(1.0);
-            let size = (
-                ((f64::from(width) * scale).round() as u32).max(1),
-                ((f64::from(height) * scale).round() as u32).max(1),
-            );
+            let size = fit_size((width, height), long, short);
             let jpeg = encode_desktop(&scaled(&image, size, resolution), quality)?;
             if jpeg.len() <= budget {
                 return Ok(Self {
@@ -635,6 +815,28 @@ fn pointer() -> Option<(f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pause_frame_is_an_independent_jpeg() -> anyhow::Result<()> {
+        let decoded = image::load_from_memory(&pause_frame()?.jpeg)?.into_rgb8();
+        assert_eq!(decoded.dimensions(), (320, 180));
+        assert!(decoded.get_pixel(148, 90)[0] > decoded.get_pixel(160, 90)[0]);
+        Ok(())
+    }
+
+    #[test]
+    fn retina_output_skips_bgra_padding_and_rejects_truncated_rows() -> anyhow::Result<()> {
+        let size = fit_size((3024, 1964), 1920, 1080);
+        assert_eq!(size, (1663, 1080));
+        let stride = 1664 * 4;
+        let mut bytes = vec![0; stride * 2];
+        bytes[stride - 4..stride].fill(123);
+        bytes[stride..stride + 4].copy_from_slice(&[30, 20, 10, 0]);
+        let output = unpack_bgra(&bytes, stride, (size.0, 2))?;
+        assert_eq!(output.get_pixel(0, 1).0, [10, 20, 30, 255]);
+        assert!(unpack_bgra(&bytes[1..], stride, (size.0, 2)).is_err());
+        Ok(())
+    }
 
     #[test]
     fn fast_candidate_can_recover_full_resolution_when_motion_stops() -> anyhow::Result<()> {

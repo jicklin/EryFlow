@@ -11,7 +11,10 @@ fn main() {
         let mut build = cc::Build::new();
         if target == "macos" {
             build.flag("-fobjc-arc");
+            build.file("native/remote_display_macos.m");
+            println!("cargo:rerun-if-changed=native/remote_display_macos.m");
             println!("cargo:rustc-link-lib=framework=AppKit");
+            println!("cargo:rustc-link-lib=framework=CoreGraphics");
         }
         let pet = if target == "macos" {
             "native/pet_macos.m"

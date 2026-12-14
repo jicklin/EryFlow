@@ -82,6 +82,8 @@ struct Session {
     last_input: Instant,
     frame: Option<RemoteFrame>,
     has_frame: bool,
+    input_paused: bool,
+    resume_after: Option<u64>,
     inputs: Vec<RemoteInput>,
     input_worker: Option<Thread>,
     decoder: Option<Thread>,
@@ -140,6 +142,8 @@ impl RemoteDesk {
             last_input: Instant::now(),
             frame: None,
             has_frame: false,
+            input_paused: false,
+            resume_after: None,
             inputs: Vec::new(),
             input_worker: None,
             decoder: None,
@@ -345,6 +349,10 @@ impl RemoteDesk {
                     && session.awaiting_ack == Some(sequence) =>
             {
                 session.awaiting_ack = None;
+                if session.resume_after == Some(sequence) {
+                    session.input_paused = false;
+                    session.resume_after = None;
+                }
                 if let Some(sent) = session.sent_at.take() {
                     session.ack_time = sent.elapsed();
                 }
@@ -366,6 +374,10 @@ impl RemoteDesk {
                 if session.status.phase == RemotePhase::Sharing && session.has_frame =>
             {
                 if session.status.view_only && !inputs.is_empty() {
+                    return;
+                }
+                if session.input_paused {
+                    session.last_input = Instant::now();
                     return;
                 }
                 if inputs.len() > MAX_INPUTS.saturating_sub(session.inputs.len()) {
@@ -444,6 +456,37 @@ impl RemoteDesk {
 
     pub fn send_clear_frame(&mut self, token: RemoteToken, frame: Arc<ClearFrame>) {
         self.publish_frame(token, RemoteMessage::ClearFrame(frame));
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub fn pause_input(&mut self, token: RemoteToken) {
+        if self.capture() != Some(token) {
+            return;
+        }
+        let session = self.current.as_mut().unwrap();
+        session.resume_after = None;
+        if !session.input_paused {
+            session.input_paused = true;
+            session.inputs.clear();
+            if !session.status.view_only {
+                session.inputs.push(RemoteInput::Release);
+            }
+            if let Some(worker) = &session.input_worker {
+                worker.unpark();
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub fn resume_with_frame(&mut self, token: RemoteToken, frame: Arc<ClearFrame>) {
+        if !self.ready_for_frame(token) {
+            return;
+        }
+        self.send_clear_frame(token, frame);
+        if let Some(session) = &mut self.current {
+            session.resume_after = session.awaiting_ack;
+            session.input_paused = session.resume_after.is_some();
+        }
     }
 
     pub fn send_region(&mut self, token: RemoteToken, origin: [u16; 2], png: Vec<u8>) {
@@ -719,6 +762,50 @@ mod tests {
         assert!(matches!(
             &*link.ack.borrow(),
             Some(Packet::Remote(_, RemoteMessage::FrameAck(3)))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn suspended_capture_releases_input_and_waits_for_resumed_frame_ack() -> Result<()> {
+        let (commands, _receiver) = mpsc::channel(4);
+        let link = RemoteLink {
+            commands,
+            input: mpsc::channel(4).0,
+            screen: watch::channel(None).0,
+            clear: true,
+            frame_ack: true,
+            resolution: true,
+            updates: true,
+            ack: watch::channel(None).0,
+            cursor: watch::channel(None).0,
+        };
+        let mut desk = RemoteDesk::default();
+        let token = RemoteToken { link: 7, id: 3 };
+        let frame = Arc::new(ClearFrame {
+            jpeg: vec![255, 216],
+        });
+        let movement = || RemoteMessage::Input(vec![RemoteInput::Move([10, 20])]);
+        desk.receive("viewer", token, true, &link, RemoteMessage::Request);
+        desk.respond(token, true)?;
+        desk.send_clear_frame(token, frame.clone());
+        desk.receive("viewer", token, true, &link, movement());
+        desk.pause_input(token);
+        desk.receive("viewer", token, true, &link, RemoteMessage::FrameAck(1));
+        desk.receive("viewer", token, true, &link, movement());
+        assert!(matches!(
+            desk.current.as_ref().unwrap().inputs.as_slice(),
+            [RemoteInput::Release]
+        ));
+        desk.apply_input(token, |_| Ok(()));
+        desk.resume_with_frame(token, frame);
+        desk.receive("viewer", token, true, &link, movement());
+        assert!(desk.current.as_ref().unwrap().inputs.is_empty());
+        desk.receive("viewer", token, true, &link, RemoteMessage::FrameAck(2));
+        desk.receive("viewer", token, true, &link, movement());
+        assert!(matches!(
+            desk.current.as_ref().unwrap().inputs.as_slice(),
+            [RemoteInput::Move([10, 20])]
         ));
         Ok(())
     }
