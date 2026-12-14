@@ -40,6 +40,7 @@ pub struct RemoteStatus {
     pub resolution: Option<RemoteResolution>,
     pub updates: bool,
     pub view_only: bool,
+    pub frame_timing: Option<[Duration; 3]>,
 }
 
 #[derive(Clone)]
@@ -86,6 +87,9 @@ struct Session {
     decoder: Option<Thread>,
     next_frame: u64,
     awaiting_ack: Option<u64>,
+    capture_worker: Option<Thread>,
+    sent_at: Option<Instant>,
+    ack_time: Duration,
 }
 
 #[derive(Default)]
@@ -129,6 +133,7 @@ impl RemoteDesk {
                 resolution: link.resolution.then(RemoteResolution::default),
                 updates: link.updates,
                 view_only: false,
+                frame_timing: None,
             },
             link: link.clone(),
             deadline: Instant::now() + APPROVAL_TIME,
@@ -140,6 +145,9 @@ impl RemoteDesk {
             decoder: None,
             next_frame: 1,
             awaiting_ack: None,
+            capture_worker: None,
+            sent_at: None,
+            ack_time: Duration::ZERO,
         });
     }
 
@@ -217,6 +225,9 @@ impl RemoteDesk {
             }
             if let Some(decoder) = session.decoder {
                 decoder.unpark();
+            }
+            if let Some(worker) = session.capture_worker {
+                worker.unpark();
             }
             if notify {
                 let _ = session
@@ -334,6 +345,12 @@ impl RemoteDesk {
                     && session.awaiting_ack == Some(sequence) =>
             {
                 session.awaiting_ack = None;
+                if let Some(sent) = session.sent_at.take() {
+                    session.ack_time = sent.elapsed();
+                }
+                if let Some(worker) = &session.capture_worker {
+                    worker.unpark();
+                }
             }
             RemoteMessage::SetResolution(resolution)
                 if session.status.phase == RemotePhase::Sharing && session.link.resolution =>
@@ -454,6 +471,27 @@ impl RemoteDesk {
         self.capture() == Some(token) && self.current.as_ref().unwrap().awaiting_ack.is_none()
     }
 
+    pub fn prepare_resolution(&mut self, token: RemoteToken) -> Option<RemoteResolution> {
+        if self.capture() != Some(token) {
+            return None;
+        }
+        let session = self.current.as_mut()?;
+        session
+            .capture_worker
+            .get_or_insert_with(std::thread::current);
+        Some(session.status.resolution.unwrap_or_default())
+    }
+
+    pub fn record_timing(&mut self, token: RemoteToken, capture: Duration, encode: Duration) {
+        if let Some(session) = self
+            .current
+            .as_mut()
+            .filter(|session| session.status.token == token)
+        {
+            session.status.frame_timing = Some([capture, encode, session.ack_time]);
+        }
+    }
+
     pub fn capture_resolution(&mut self, token: RemoteToken) -> Option<RemoteResolution> {
         self.ready_for_frame(token).then(|| {
             self.current
@@ -497,6 +535,8 @@ impl RemoteDesk {
                 let sequence = session.next_frame;
                 session.next_frame += 1;
                 session.awaiting_ack = Some(sequence);
+                session.sent_at =
+                    (!matches!(frame, RemoteMessage::Unchanged(_))).then(Instant::now);
                 match frame {
                     RemoteMessage::ClearFrame(frame) => RemoteMessage::PacedFrame(sequence, frame),
                     frame => frame,

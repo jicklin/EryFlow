@@ -126,6 +126,38 @@ fn main() -> anyhow::Result<()> {
             })?;
             let status = sharer.remote_status().unwrap();
             assert!(status.clear && status.updates);
+            let (mut settings, viewer_pin) = if name == "host" {
+                (host_settings.clone(), &a.pin)
+            } else {
+                (
+                    Settings {
+                        name: "alpha".into(),
+                        ..applicant.clone()
+                    },
+                    &host.pin,
+                )
+            };
+            assert!(!sharer.auto_accepts(&settings, &status));
+            settings
+                .remote_auto_accept
+                .insert(b.pin.clone(), status.peer.clone());
+            assert!(!sharer.auto_accepts(&settings, &status));
+            settings
+                .remote_auto_accept
+                .insert(viewer_pin.clone(), status.peer.clone());
+            let saved = root.join("remote-settings.json");
+            config::save(&saved, &settings)?;
+            let mut saved_settings = config::load_settings(&saved)?;
+            assert!(sharer.auto_accepts(&saved_settings, &status));
+            let mut stale = status.clone();
+            stale.token.link += 1;
+            assert!(!sharer.auto_accepts(&saved_settings, &stale));
+            saved_settings.remote_auto_accept.remove(viewer_pin);
+            assert!(!sharer.auto_accepts(&saved_settings, &status));
+            settings.peers.clear();
+            settings.server_fingerprint.clear();
+            settings.prune_remote_access();
+            assert!(settings.remote_auto_accept.is_empty());
             let share = status.token;
             let view = viewer.remote_status().unwrap().token;
             assert!(sharer.remote_capture().lock().unwrap().capture().is_none());
@@ -239,7 +271,7 @@ fn main() -> anyhow::Result<()> {
         beta.end_remote(beta.remote_status().unwrap().token);
         wait(|| hostnet.remote_status().is_none())?;
         println!(
-            "PASS: bidirectional remote desktop approval, view-only, partial frames, idle refresh, pacing, resolution, cursor, input and termination"
+            "PASS: bidirectional remote desktop approval, certificate-bound auto-accept and revocation, view-only, partial frames, idle refresh, pacing, resolution, cursor, input and termination"
         );
     }
     wait(|| matches!(alpha.pet_route(), Some((0, 2, _))))?;

@@ -235,6 +235,7 @@ struct App {
     remote_viewer: Viewer,
     remote_capture: Option<(RemoteToken, ScreenCapture)>,
     remote_permission_error: Option<(RemoteToken, String)>,
+    remote_grant: Option<(String, String)>,
     query: String,
     logs: VecDeque<String>,
     note: String,
@@ -434,6 +435,7 @@ impl App {
             remote_viewer: Viewer::default(),
             remote_capture: None,
             remote_permission_error: None,
+            remote_grant: None,
             query: String::new(),
             logs: VecDeque::new(),
             note: String::new(),
@@ -668,6 +670,7 @@ impl App {
     }
 
     fn save(&mut self) -> Result<()> {
+        self.settings.prune_remote_access();
         config::save(&self.directory.join("settings.json"), &self.settings)?;
         self.configure_locator();
         #[cfg(any(windows, target_os = "macos"))]
@@ -759,6 +762,7 @@ impl App {
     }
 
     fn stop(&mut self) {
+        self.remote_grant = None;
         if let Some(active) = &self.active
             && let Some(status) = active.network.remote_status()
         {
@@ -1542,8 +1546,104 @@ impl App {
         }
     }
 
+    fn set_remote_access(&mut self, name: &str, pin: &str, allow: bool) -> Result<()> {
+        let mut settings = self
+            .active
+            .as_ref()
+            .map_or_else(|| self.settings.clone(), |active| active.settings.clone());
+        if allow {
+            let active = self.active.as_ref().context("请先启动连接")?;
+            anyhow::ensure!(
+                active.network.remote_status().is_none(),
+                "请先结束当前远程会话"
+            );
+            anyhow::ensure!(
+                settings.paired_remote(name, pin)
+                    && active
+                        .network
+                        .remote_identity(name)
+                        .is_some_and(|(_, current)| current == pin),
+                "设备已断开或配对信息已变更"
+            );
+            crate::remote_input::check_permission(false)?;
+            settings
+                .remote_auto_accept
+                .insert(pin.to_owned(), name.to_owned());
+        } else {
+            settings.remote_auto_accept.remove(pin);
+        }
+        config::save(&self.directory.join("settings.json"), &settings)?;
+        self.settings
+            .remote_auto_accept
+            .clone_from(&settings.remote_auto_accept);
+        if let Some(active) = &mut self.active {
+            active.settings.remote_auto_accept = settings.remote_auto_accept;
+            if !allow
+                && let Some(status) = active.network.remote_status()
+                && status.phase == RemotePhase::Sharing
+                && status.peer == name
+                && active
+                    .network
+                    .remote_identity(name)
+                    .is_some_and(|(id, current)| id == status.token.link && current == pin)
+            {
+                active.network.end_remote(status.token);
+            }
+        }
+        Ok(())
+    }
+
+    fn remote_access_panel(&mut self, ui: &mut egui::Ui) {
+        let mut revoke = None;
+        ui.group(|ui| {
+            ui.strong("自动接受远程控制");
+            if self.settings.remote_auto_accept.is_empty() {
+                ui.weak("默认逐次确认。可在下方直连设备中授权自己的电脑。");
+            }
+            for (pin, name) in &self.settings.remote_auto_accept {
+                ui.push_id(pin, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!(
+                            "{name} · {}",
+                            pin.chars().take(12).collect::<String>()
+                        ))
+                        .on_hover_text(pin);
+                        if ui.button("撤销并结束共享").clicked() {
+                            revoke = Some((name.clone(), pin.clone()));
+                        }
+                    })
+                });
+            }
+        });
+        if let Some((name, pin)) = revoke
+            && let Err(error) = self.set_remote_access(&name, &pin, false)
+        {
+            self.report(format!("撤销失败：{error:#}"));
+        }
+        if let Some((name, pin)) = self.remote_grant.clone() {
+            let modal = egui::Modal::new(egui::Id::new("remote-grant")).show(ui.ctx(), |ui| {
+                ui.set_width(380.0);
+                ui.heading(format!("允许 {name} 自动控制本机？"));
+                ui.label("以后这台电脑可以直接查看共享显示器并操作本机键鼠。请核对设备指纹，授权持续到你撤销为止。");
+                ui.monospace(&pin);
+                ui.horizontal(|ui| {
+                    if ui.button("取消").clicked() { self.remote_grant = None; }
+                    if ui.button("确认授权").clicked() {
+                        self.remote_grant = None;
+                        if let Err(error) = self.set_remote_access(&name, &pin, true) {
+                            self.report(format!("无法自动接受远程控制：{error:#}"));
+                        }
+                    }
+                });
+            });
+            if modal.should_close() {
+                self.remote_grant = None;
+            }
+        }
+    }
+
     fn remote_page(&mut self, ui: &mut egui::Ui) {
-        heading(ui, "远程桌面", "选择已配对的在线电脑，连接需由对方确认。");
+        heading(ui, "远程桌面", "选择已配对的在线电脑发起远程控制。");
         ui.group(|ui| self.input_sharing_control(ui));
         ui.group(|ui| {
             let mut display = self.settings.remote_display;
@@ -1568,6 +1668,7 @@ impl App {
                 self.displays = displays();
             }
         });
+        self.remote_access_panel(ui);
         let Some(active) = &self.active else {
             ui.label("先启动连接，等待已配对设备上线。");
             return;
@@ -1624,6 +1725,15 @@ impl App {
                         .clicked()
                     {
                         request = Some(name.clone());
+                    }
+                    if supported
+                        && let Some((_, pin)) = network.remote_identity(&name)
+                        && !active.settings.allows_remote(&name, &pin)
+                        && ui
+                            .add_enabled(status.is_none(), egui::Button::new("自动接受此设备…"))
+                            .clicked()
+                    {
+                        self.remote_grant = Some((name.clone(), pin));
                     }
                 });
             });
@@ -1690,53 +1800,73 @@ impl App {
                     }
                 }
             }
-            RemotePhase::Incoming | RemotePhase::Sharing => match remote_view::share_window(
-                ctx,
-                &status,
-                display.map(|display| display.label.as_str()),
-                permission_error,
-            ) {
-                Some(ShareAction::Allow { view_only }) if status.phase == RemotePhase::Incoming => {
-                    if let Err(error) = crate::remote_input::check_permission(view_only) {
-                        self.remote_permission_error = Some((status.token, error.to_string()));
-                        return;
+            RemotePhase::Incoming | RemotePhase::Sharing => {
+                let automatic = display.is_some()
+                    && permission_error.is_none()
+                    && network.auto_accepts(&active.settings, &status);
+                let action = if automatic {
+                    Some(ShareAction::Allow { view_only: false })
+                } else {
+                    remote_view::share_window(
+                        ctx,
+                        &status,
+                        display.map(|display| display.label.as_str()),
+                        permission_error,
+                    )
+                };
+                match action {
+                    Some(ShareAction::Allow { view_only })
+                        if status.phase == RemotePhase::Incoming =>
+                    {
+                        if let Err(error) = crate::remote_input::check_permission(view_only) {
+                            self.remote_permission_error = Some((status.token, error.to_string()));
+                            return;
+                        }
+                        self.remote_permission_error = None;
+                        let result = (|| {
+                            let display_id =
+                                display.context("找不到所选显示器，请刷新显示器列表")?.id;
+                            if view_only {
+                                network
+                                    .remote_capture()
+                                    .lock()
+                                    .unwrap()
+                                    .allow_view_only(status.token)?;
+                            } else {
+                                network.respond_remote(status.token, true)?;
+                            }
+                            ScreenCapture::start_remote(
+                                network.remote_capture(),
+                                status.token,
+                                display_id,
+                                status.clear,
+                            )
+                        })();
+                        match result {
+                            Ok(capture) => {
+                                self.remote_capture = Some((status.token, capture));
+                                if automatic {
+                                    self.log(format!("已自动接受 {} 的远程控制", status.peer));
+                                    ctx.request_repaint();
+                                }
+                            }
+                            Err(error) => {
+                                network
+                                    .fail_remote(status.token, format!("无法开始共享：{error:#}"));
+                            }
+                        }
                     }
-                    self.remote_permission_error = None;
-                    let result = (|| {
-                        let display_id = display.context("找不到所选显示器，请刷新显示器列表")?.id;
-                        if view_only {
-                            network
-                                .remote_capture()
-                                .lock()
-                                .unwrap()
-                                .allow_view_only(status.token)?;
+                    Some(ShareAction::End) => {
+                        if status.phase == RemotePhase::Incoming {
+                            let _ = network.respond_remote(status.token, false);
                         } else {
-                            network.respond_remote(status.token, true)?;
+                            network.end_remote(status.token);
                         }
-                        ScreenCapture::start_remote(
-                            network.remote_capture(),
-                            status.token,
-                            display_id,
-                            status.clear,
-                        )
-                    })();
-                    match result {
-                        Ok(capture) => self.remote_capture = Some((status.token, capture)),
-                        Err(error) => {
-                            network.fail_remote(status.token, format!("无法开始共享：{error:#}"));
-                        }
+                        self.remote_capture = None;
                     }
+                    _ => {}
                 }
-                Some(ShareAction::End) => {
-                    if status.phase == RemotePhase::Incoming {
-                        let _ = network.respond_remote(status.token, false);
-                    } else {
-                        network.end_remote(status.token);
-                    }
-                    self.remote_capture = None;
-                }
-                _ => {}
-            },
+            }
             RemotePhase::Requested => {}
         }
         ctx.request_repaint_after(Duration::from_millis(

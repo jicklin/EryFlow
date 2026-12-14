@@ -29,6 +29,8 @@ pub struct Viewer {
     buttons: BTreeSet<MouseButton>,
     last_send: Option<Instant>,
     resolution_popup_open: bool,
+    resolution_chosen: bool,
+    floating_toolbar: Option<Rect>,
     resolution_error: Option<String>,
     read_only: bool,
     actual_size: bool,
@@ -154,7 +156,25 @@ impl Viewer {
                         viewport.maximized == Some(true),
                     )
                 });
-                egui::TopBottomPanel::top("remote-control-toolbar").show(ctx, |ui| {
+                let screen = ctx.screen_rect();
+                let pointer = ctx.input(|input| input.pointer.hover_pos());
+                let reveal = Rect::from_center_size(screen.center_top(), vec2(180.0, 14.0));
+                let show_toolbar = self.resolution_popup_open
+                    || pointer.is_some_and(|pos| {
+                        reveal.contains(pos)
+                            || self
+                                .floating_toolbar
+                                .is_some_and(|rect| rect.expand(5.0).contains(pos))
+                    });
+                if fullscreen
+                    && !self.resolution_chosen
+                    && resolution == Some(RemoteResolution::Balanced)
+                    && screen.height() * ctx.pixels_per_point() > 900.0
+                {
+                    resolution = Some(RemoteResolution::Sharp);
+                    self.resolution_chosen = true;
+                }
+                let mut toolbar = |ui: &mut egui::Ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.add(
                             egui::Label::new(egui::RichText::new(&status.peer).strong()).truncate(),
@@ -197,11 +217,16 @@ impl Viewer {
                                         RemoteResolution::Balanced,
                                         RemoteResolution::Sharp,
                                     ] {
-                                        ui.selectable_value(
-                                            resolution,
-                                            option,
-                                            resolution_label(option),
-                                        );
+                                        if ui
+                                            .selectable_value(
+                                                resolution,
+                                                option,
+                                                resolution_label(option),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.resolution_chosen = true;
+                                        }
                                     }
                                 });
                             self.resolution_popup_open =
@@ -211,6 +236,7 @@ impl Viewer {
                         }
                         if ui
                             .button(if fullscreen { "退出全屏" } else { "全屏" })
+                            .on_hover_text("全屏时将鼠标移到屏幕顶部中央可显示工具栏")
                             .clicked()
                         {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
@@ -240,7 +266,28 @@ impl Viewer {
                     if let Some(error) = &self.resolution_error {
                         ui.label(format!("无法切换分辨率：{error}"));
                     }
-                });
+                };
+                self.floating_toolbar = if fullscreen {
+                    if show_toolbar {
+                        let width = (screen.width() - 20.0).clamp(240.0, 920.0);
+                        let response = egui::Area::new(egui::Id::new("remote-fullscreen-toolbar"))
+                            .anchor(egui::Align2::CENTER_TOP, egui::Vec2::ZERO)
+                            .movable(false)
+                            .default_width(width)
+                            .show(ctx, |ui| {
+                                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                    ui.set_width(width);
+                                    toolbar(ui);
+                                });
+                            });
+                        Some(response.response.rect)
+                    } else {
+                        None
+                    }
+                } else {
+                    egui::TopBottomPanel::top("remote-control-toolbar").show(ctx, toolbar);
+                    None
+                };
                 #[cfg(windows)]
                 if !fullscreen && !maximized && resize_grip(ctx, !resolution_menu_used) {
                     self.release(&mut events);
@@ -269,10 +316,13 @@ impl Viewer {
                                 self.collect_input(ctx, rect, area, &mut events);
                             }
                             let local_cursor_in_frame = ctx.input(|input| {
-                                input
-                                    .pointer
-                                    .hover_pos()
-                                    .is_some_and(|pos| area.contains(pos) && rect.contains(pos))
+                                input.pointer.hover_pos().is_some_and(|pos| {
+                                    area.contains(pos)
+                                        && rect.contains(pos)
+                                        && !self
+                                            .floating_toolbar
+                                            .is_some_and(|toolbar| toolbar.contains(pos))
+                                })
                             });
                             if status.clear {
                                 if !local_cursor_in_frame && let Some(cursor) = status.cursor {
@@ -351,6 +401,9 @@ impl Viewer {
         out: &mut Vec<RemoteInput>,
     ) {
         let visible = area.intersect(rect);
+        let toolbar = self.floating_toolbar;
+        let on_desktop =
+            |pos| visible.contains(pos) && !toolbar.is_some_and(|bar| bar.contains(pos));
         ctx.input(|input| {
             if !input.focused || input.viewport().minimized == Some(true) || !rect.is_positive() {
                 self.release(out);
@@ -361,8 +414,7 @@ impl Viewer {
                 match *event {
                     Event::PointerMoved(pos) => {
                         pointer = Some(pos);
-                        if self.input_enabled && (visible.contains(pos) || !self.buttons.is_empty())
-                        {
+                        if self.input_enabled && (on_desktop(pos) || !self.buttons.is_empty()) {
                             let movement = RemoteInput::Move(point(rect, pos));
                             if let Some(last @ RemoteInput::Move(_)) = out.last_mut() {
                                 *last = movement;
@@ -378,7 +430,7 @@ impl Viewer {
                         modifiers,
                     } => {
                         pointer = Some(pos);
-                        if pressed && !visible.contains(pos) {
+                        if pressed && !on_desktop(pos) {
                             self.release(out);
                             continue;
                         }
@@ -402,7 +454,7 @@ impl Viewer {
                         delta,
                         modifiers,
                     } if self.input_enabled => {
-                        if let Some(pos) = pointer.filter(|pos| visible.contains(*pos)) {
+                        if let Some(pos) = pointer.filter(|pos| on_desktop(*pos)) {
                             self.send_modifiers(modifiers, out);
                             let scale = match unit {
                                 egui::MouseWheelUnit::Point => 3.0,
@@ -463,11 +515,17 @@ fn desktop_rect(
     pan: &mut egui::Vec2,
 ) -> (Rect, Rect) {
     let area = ui.available_rect_before_wrap();
-    if !actual_size || !area.is_positive() {
-        let scale = (area.size() / pixels).min_elem().max(0.0);
-        return (area, Rect::from_center_size(area.center(), pixels * scale));
-    }
     let density = ui.ctx().pixels_per_point();
+    if !actual_size || !area.is_positive() {
+        let available = (area.size() * density).round();
+        let scale = (available / pixels).min_elem().max(0.0);
+        let size = (pixels * scale).round();
+        let origin = (area.min.to_vec2() * density + (available - size) * 0.5).round();
+        return (
+            area,
+            Rect::from_min_size((origin / density).to_pos2(), size / density),
+        );
+    }
     let size = pixels / density;
     ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
     let scroll = egui::ScrollArea::both()
@@ -534,6 +592,34 @@ fn resize_grip(ctx: &egui::Context, enabled: bool) -> bool {
 #[cfg(test)]
 mod window_tests {
     use super::*;
+
+    #[test]
+    fn retina_frame_aligns_to_physical_pixels_at_fractional_dpi() {
+        let ctx = egui::Context::default();
+        let density = 1.25;
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                vec2(1920.0, 1080.0) / density,
+            )),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .entry(ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(density);
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let mut pan = egui::Vec2::ZERO;
+                    let (_, rect) = desktop_rect(ui, vec2(1663.0, 1080.0), false, &mut pan);
+                    assert_eq!(rect.min.to_vec2() * density, vec2(129.0, 0.0));
+                    assert_eq!(rect.max.to_vec2() * density, vec2(1792.0, 1080.0));
+                });
+        });
+    }
 
     #[test]
     fn native_pixels_and_pointer_follow_pan_at_high_dpi() {
@@ -794,6 +880,15 @@ pub fn share_window(
                         .clicked()
                     {
                         action = Some(ShareAction::End);
+                    }
+                    if let Some([capture, encode, ack]) = status.frame_timing {
+                        ui.weak(format!(
+                            "采集 {} ms · 编码 {} ms · 回执 {} ms",
+                            capture.as_millis(),
+                            encode.as_millis(),
+                            ack.as_millis()
+                        ))
+                        .on_hover_text("回执耗时包括传输、对方解码显示和确认返回的时间");
                     }
                 });
             });

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs,
     io::{BufReader, BufWriter, Write},
     path::{Path, PathBuf},
@@ -129,6 +129,7 @@ pub struct Settings {
     pub share_screen: bool,
     pub capture_display: usize,
     pub remote_display: usize,
+    pub remote_auto_accept: BTreeMap<String, String>,
     pub mirror_display: usize,
     pub audio: bool,
     pub volume: f32,
@@ -171,6 +172,7 @@ impl Default for Settings {
             share_screen: false,
             capture_display: 1,
             remote_display: 1,
+            remote_auto_accept: BTreeMap::new(),
             mirror_display: 1,
             audio: false,
             volume: 0.8,
@@ -199,6 +201,28 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn paired_remote(&self, name: &str, pin: &str) -> bool {
+        match self.role {
+            Role::Server => self.peers.iter().any(|peer| {
+                peer.name == name && normalize_pin(&peer.fingerprint).as_deref() == Some(pin)
+            }),
+            Role::Client => normalize_pin(&self.server_fingerprint).as_deref() == Some(pin),
+        }
+    }
+
+    pub fn allows_remote(&self, name: &str, pin: &str) -> bool {
+        self.remote_auto_accept
+            .get(pin)
+            .is_some_and(|peer| peer == name)
+            && self.paired_remote(name, pin)
+    }
+
+    pub fn prune_remote_access(&mut self) {
+        let mut grants = std::mem::take(&mut self.remote_auto_accept);
+        grants.retain(|pin, name| self.paired_remote(name, pin));
+        self.remote_auto_accept = grants;
+    }
+
     pub fn history_capacity_bytes(&self) -> Option<usize> {
         (!self.history_capacity_unlimited)
             .then(|| self.history_capacity_mib.clamp(1, HISTORY_CAPACITY_MIB_MAX) * 1024 * 1024)
@@ -369,6 +393,7 @@ pub fn load_settings(path: &Path) -> Result<Settings> {
         settings.pet_skin = PetSkin::Dog;
     }
     settings.pet_reminders.clamp_minutes();
+    settings.prune_remote_access();
     Ok(settings)
 }
 

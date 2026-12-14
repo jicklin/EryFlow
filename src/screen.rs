@@ -7,6 +7,7 @@ use crate::{
         ScreenPoint,
     },
 };
+use fast_image_resize as resize;
 use image::{ImageEncoder, RgbaImage, imageops::FilterType};
 use std::borrow::Cow;
 use std::{
@@ -172,6 +173,16 @@ impl ScreenCapture {
 
 type Bounds = (i32, i32, u32, u32);
 
+#[cfg(windows)]
+mod windows_capture;
+
+enum Prepared {
+    Full(FrameCache),
+    Region([u16; 2], Vec<u8>, RgbaImage),
+    Refined(Arc<ClearFrame>),
+    Refresh,
+}
+
 fn stream_remote(
     monitor: &xcap::Monitor,
     bounds: Bounds,
@@ -189,49 +200,112 @@ fn stream_remote(
         .is_some_and(|status| status.token == token && status.updates);
     let mut cached: Option<FrameCache> = None;
     let mut last_sent = Instant::now();
+    let mut measured = Instant::now();
+    let mut retry_quality = Instant::now();
+    #[cfg(windows)]
+    let mut native = if clear {
+        windows_capture::Capture::new(monitor.id()?, bounds)
+    } else {
+        None
+    };
     while !stop.load(Ordering::Acquire) && desk.lock().unwrap().capture() == Some(token) {
         let start = Instant::now();
         if clear {
-            let resolution = desk.lock().unwrap().capture_resolution(token);
+            let resolution = desk.lock().unwrap().prepare_resolution(token);
             let Some(resolution) = resolution else {
-                std::thread::sleep(Duration::from_millis(5));
-                continue;
+                break;
             };
-            anyhow::ensure!(monitor_bounds(monitor)? == bounds, "显示器位置或大小已更改");
-            let image = monitor.capture_image()?;
-            if let Some(previous) = &mut cached
+            let fallback = || -> anyhow::Result<_> {
+                anyhow::ensure!(monitor_bounds(monitor)? == bounds, "显示器位置或大小已更改");
+                Ok(monitor.capture_image()?)
+            };
+            #[cfg(windows)]
+            let image = match &mut native {
+                Some(capture) => capture.read()?,
+                None => fallback()?,
+            };
+            #[cfg(not(windows))]
+            let image = fallback()?;
+            let captured = Instant::now();
+            let prepared = if let Some(previous) = &mut cached
                 && resolution == previous.resolution
                 && image == previous.image
             {
                 if updates && previous.refine && last_sent.elapsed() >= Duration::from_millis(550) {
                     previous.refine = false;
-                    if let Some(frame) = previous.refined_frame()? {
-                        desk.lock().unwrap().send_clear_frame(token, frame);
-                        last_sent = Instant::now();
+                    if previous.candidate > 0 {
+                        let mut restored = FrameCache::encode(image, resolution, 0)?;
+                        if restored.candidate < previous.candidate {
+                            restored.refine = resolution != RemoteResolution::Smooth;
+                            Some(Prepared::Full(restored))
+                        } else {
+                            previous.refined_frame()?.map(Prepared::Refined)
+                        }
+                    } else {
+                        previous.refined_frame()?.map(Prepared::Refined)
                     }
                 } else if last_sent.elapsed() >= refresh {
-                    let mut desk = desk.lock().unwrap();
-                    if updates {
-                        desk.send_unchanged(token);
-                    } else {
-                        desk.send_clear_frame(token, previous.frame.clone());
-                    }
-                    last_sent = Instant::now();
+                    Some(Prepared::Refresh)
+                } else {
+                    None
                 }
             } else if updates
                 && let Some(previous) = &mut cached
                 && previous.resolution == resolution
                 && let Some((origin, png)) = previous.region(&image)?
             {
-                desk.lock().unwrap().send_region(token, origin, png);
-                previous.image = image;
-                last_sent = Instant::now();
+                Some(Prepared::Region(origin, png, image))
             } else {
-                let cache = FrameCache::new(image, resolution)?;
-                desk.lock()
-                    .unwrap()
-                    .send_clear_frame(token, cache.frame.clone());
-                cached = Some(cache);
+                let first = cached
+                    .as_ref()
+                    .filter(|previous| previous.resolution == resolution && start < retry_quality)
+                    .map_or(0, |previous| previous.candidate);
+                let cache = FrameCache::encode(image, resolution, first)?;
+                if first == 0 || cache.candidate > first {
+                    retry_quality = start + Duration::from_secs(1);
+                }
+                Some(Prepared::Full(cache))
+            };
+            if let Some(prepared) = prepared {
+                let encoded = Instant::now();
+                let mut session = desk.lock().unwrap();
+                while session.capture() == Some(token)
+                    && !session.ready_for_frame(token)
+                    && !stop.load(Ordering::Acquire)
+                {
+                    drop(session);
+                    std::thread::park_timeout(Duration::from_millis(20));
+                    session = desk.lock().unwrap();
+                }
+                if stop.load(Ordering::Acquire) || session.capture() != Some(token) {
+                    break;
+                }
+                if session.capture_resolution(token) != Some(resolution)
+                    || encoded.elapsed() > Duration::from_millis(100)
+                {
+                    continue;
+                }
+                if !matches!(prepared, Prepared::Refresh)
+                    && measured.elapsed() >= Duration::from_secs(1)
+                {
+                    session.record_timing(token, captured - start, encoded - captured);
+                    measured = Instant::now();
+                }
+                match prepared {
+                    Prepared::Full(cache) => {
+                        session.send_clear_frame(token, cache.frame.clone());
+                        cached = Some(cache);
+                    }
+                    Prepared::Region(origin, png, image) => {
+                        session.send_region(token, origin, png);
+                        cached.as_mut().unwrap().image = image;
+                    }
+                    Prepared::Refined(frame) => session.send_clear_frame(token, frame),
+                    Prepared::Refresh if updates => session.send_unchanged(token),
+                    Prepared::Refresh => {
+                        session.send_clear_frame(token, cached.as_ref().unwrap().frame.clone())
+                    }
+                }
                 last_sent = Instant::now();
             }
         } else {
@@ -294,10 +368,11 @@ fn encoding_options(resolution: RemoteResolution) -> (usize, &'static [(u32, u32
             &[(1600, 900, 78), (1280, 720, 70), (800, 450, 60)][..],
         ),
         RemoteResolution::Sharp => (
-            512 * 1024,
+            1024 * 1024,
             &[
+                (1920, 1080, 88),
                 (1920, 1080, 82),
-                (1600, 900, 78),
+                (1600, 900, 82),
                 (1280, 720, 70),
                 (800, 450, 60),
             ][..],
@@ -307,27 +382,71 @@ fn encoding_options(resolution: RemoteResolution) -> (usize, &'static [(u32, u32
 
 struct FrameCache {
     resolution: RemoteResolution,
+    candidate: usize,
     image: RgbaImage,
     size: (u32, u32),
     frame: Arc<ClearFrame>,
     refine: bool,
 }
 
-fn scaled(image: &RgbaImage, (width, height): (u32, u32)) -> Cow<'_, RgbaImage> {
+fn scaled(
+    image: &RgbaImage,
+    (width, height): (u32, u32),
+    resolution: RemoteResolution,
+) -> Cow<'_, RgbaImage> {
     if image.dimensions() == (width, height) {
         Cow::Borrowed(image)
     } else {
-        Cow::Owned(image::imageops::thumbnail(image, width, height))
+        let source = resize::images::ImageRef::new(
+            image.width(),
+            image.height(),
+            image,
+            resize::PixelType::U8x4,
+        )
+        .expect("RGBA buffer matches image dimensions");
+        let mut output = resize::images::Image::new(width, height, resize::PixelType::U8x4);
+        let filter = match resolution {
+            RemoteResolution::Sharp => resize::FilterType::CatmullRom,
+            _ => resize::FilterType::Bilinear,
+        };
+        let options = resize::ResizeOptions::new()
+            .resize_alg(resize::ResizeAlg::Convolution(filter))
+            .use_alpha(false);
+        if resize::Resizer::new()
+            .resize(&source, &mut output, &options)
+            .is_err()
+        {
+            return Cow::Owned(image::imageops::thumbnail(image, width, height));
+        }
+        Cow::Owned(RgbaImage::from_raw(width, height, output.into_vec()).expect("RGBA output"))
     }
 }
 
+fn encode_desktop(image: &RgbaImage, quality: u8) -> anyhow::Result<Vec<u8>> {
+    let mut jpeg = Vec::with_capacity(128 * 1024);
+    let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, quality);
+    if quality >= 82 {
+        encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_1_1);
+    }
+    encoder.encode(
+        image,
+        image.width().try_into()?,
+        image.height().try_into()?,
+        jpeg_encoder::ColorType::Rgba,
+    )?;
+    Ok(jpeg)
+}
+
 impl FrameCache {
-    fn new(image: RgbaImage, resolution: RemoteResolution) -> anyhow::Result<Self> {
+    fn encode(
+        image: RgbaImage,
+        resolution: RemoteResolution,
+        first: usize,
+    ) -> anyhow::Result<Self> {
         let (budget, candidates) = encoding_options(resolution);
         let (width, height) = image.dimensions();
         anyhow::ensure!(width > 0 && height > 0, "屏幕画面为空");
-        let mut jpeg = Vec::new();
-        for &(long, short, quality) in candidates {
+        for (candidate, &(long, short, quality)) in candidates.iter().enumerate().skip(first) {
             let (max_width, max_height) = if width >= height {
                 (long, short)
             } else {
@@ -340,16 +459,15 @@ impl FrameCache {
                 ((f64::from(width) * scale).round() as u32).max(1),
                 ((f64::from(height) * scale).round() as u32).max(1),
             );
-            jpeg.clear();
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality)
-                .encode_image(scaled(&image, size).as_ref())?;
+            let jpeg = encode_desktop(&scaled(&image, size, resolution), quality)?;
             if jpeg.len() <= budget {
                 return Ok(Self {
                     resolution,
+                    candidate,
                     image,
                     size,
                     frame: Arc::new(ClearFrame { jpeg }),
-                    refine: resolution != RemoteResolution::Smooth,
+                    refine: resolution != RemoteResolution::Smooth || candidate > 0,
                 });
             }
         }
@@ -357,13 +475,13 @@ impl FrameCache {
     }
 
     fn refined_frame(&self) -> anyhow::Result<Option<Arc<ClearFrame>>> {
-        let mut jpeg = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 92)
-            .encode_image(scaled(&self.image, self.size).as_ref())?;
-        Ok(
-            (jpeg.len() <= encoding_options(self.resolution).0 && jpeg != self.frame.jpeg)
-                .then(|| Arc::new(ClearFrame { jpeg })),
-        )
+        let (quality, limit) = if self.resolution == RemoteResolution::Sharp {
+            (95, 2 * 1024 * 1024)
+        } else {
+            (92, encoding_options(self.resolution).0)
+        };
+        let jpeg = encode_desktop(&scaled(&self.image, self.size, self.resolution), quality)?;
+        Ok((jpeg.len() <= limit && jpeg != self.frame.jpeg).then(|| Arc::new(ClearFrame { jpeg })))
     }
 
     fn region(&self, image: &RgbaImage) -> anyhow::Result<Option<([u16; 2], Vec<u8>)>> {
@@ -413,7 +531,7 @@ impl FrameCache {
             }
         }
         let (origin_x, region_width) = project(left, right, width, self.size.0);
-        let scaled_image = scaled(image, self.size);
+        let scaled_image = scaled(image, self.size, self.resolution);
         let patch = image::imageops::crop_imm(
             scaled_image.as_ref(),
             origin_x,
@@ -519,13 +637,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fast_candidate_can_recover_full_resolution_when_motion_stops() -> anyhow::Result<()> {
+        let desktop = RgbaImage::from_pixel(1600, 900, image::Rgba([96, 128, 160, 255]));
+        let moving = FrameCache::encode(desktop, RemoteResolution::Balanced, 1)?;
+        assert_eq!(moving.size, (1280, 720));
+        assert!(moving.refine);
+        let restored = FrameCache::encode(moving.image, moving.resolution, 0)?;
+        assert_eq!(restored.size, (1600, 900));
+        Ok(())
+    }
+
+    #[test]
     fn caret_update_matches_scaled_pixels_and_large_changes_use_full_frames() -> anyhow::Result<()>
     {
         let background = image::Rgba([245, 245, 245, 255]);
         let ink = image::Rgba([12, 42, 96, 255]);
         let desktop = RgbaImage::from_pixel(1920, 1080, background);
         for resolution in [RemoteResolution::Sharp, RemoteResolution::Balanced] {
-            let cache = FrameCache::new(desktop.clone(), resolution)?;
+            let cache = FrameCache::encode(desktop.clone(), resolution, 0)?;
             assert!(cache.region(&desktop)?.is_none());
             let mut changed = desktop.clone();
             for row in 1060..1080 {
@@ -536,10 +665,10 @@ mod tests {
             let (origin, png) = cache.region(&changed)?.unwrap();
             let patch =
                 image::load_from_memory_with_format(&png, image::ImageFormat::Png)?.into_rgba8();
-            let mut rebuilt = scaled(&desktop, cache.size).into_owned();
+            let mut rebuilt = scaled(&desktop, cache.size, resolution).into_owned();
             image::imageops::replace(&mut rebuilt, &patch, origin[0].into(), origin[1].into());
-            assert!(rebuilt == *scaled(&changed, cache.size));
-            let full = FrameCache::new(changed, resolution)?;
+            assert!(rebuilt == *scaled(&changed, cache.size, resolution));
+            let full = FrameCache::encode(changed, resolution, 0)?;
             println!(
                 "{:?} caret: {} JPEG bytes, {} PNG bytes",
                 cache.size,
@@ -565,10 +694,11 @@ mod tests {
             (RemoteResolution::Balanced, (3840, 2160), (1600, 900)),
             (RemoteResolution::Balanced, (1440, 2560), (900, 1600)),
             (RemoteResolution::Sharp, (2560, 1440), (1920, 1080)),
+            (RemoteResolution::Sharp, (3024, 1964), (1663, 1080)),
         ] {
             let picture =
                 RgbaImage::from_pixel(source.0, source.1, image::Rgba([96, 128, 160, 255]));
-            let encoded = FrameCache::new(picture, resolution)?;
+            let encoded = FrameCache::encode(picture, resolution, 0)?;
             let decoded = crate::clipboard::decode(
                 &encoded.frame.jpeg,
                 image::ImageFormat::Jpeg,

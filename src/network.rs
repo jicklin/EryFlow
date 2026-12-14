@@ -118,6 +118,7 @@ pub struct Media {
 
 #[derive(Clone)]
 struct Link {
+    peer_pin: String,
     pet: bool,
     effects: PetEffects,
     address: SocketAddr,
@@ -483,6 +484,20 @@ impl Network {
         targets
     }
 
+    pub fn remote_identity(&self, name: &str) -> Option<(u64, String)> {
+        let links = self.session.links.lock().unwrap();
+        let link = links.get(name)?;
+        link.remote.as_ref()?;
+        Some((link.id, link.peer_pin.clone()))
+    }
+
+    pub fn auto_accepts(&self, settings: &Settings, status: &RemoteStatus) -> bool {
+        status.phase == crate::remote_session::RemotePhase::Incoming
+            && self.remote_identity(&status.peer).is_some_and(|(id, pin)| {
+                id == status.token.link && settings.allows_remote(&status.peer, &pin)
+            })
+    }
+
     pub fn request_remote(&self, peer: &str) -> Result<()> {
         let links = self.session.links.lock().unwrap();
         let (id, link) = links
@@ -807,7 +822,7 @@ impl Session {
                             let hello = session.hello(&mut tls).await?;
                             ensure!(&hello.name == expected, "证书对应的设备名应为 {expected}，而不是 {}", hello.name);
                             let pet = tls.get_ref().1.alpn_protocol() == Some(PET_ALPN);
-                            session.link(tls, hello, address, pet).await
+                            session.link(tls, hello, address, pet, pin).await
                         }.await;
                         if let Err(error) = result { session.emit(Event::Status(format!("客户端连接结束：{error:#}"))); }
                     });
@@ -879,7 +894,14 @@ impl Session {
                 .await??;
                 let hello = self.hello(&mut tls).await?;
                 let pet = tls.get_ref().1.alpn_protocol() == Some(PET_ALPN);
-                self.link(tls, hello, address, pet).await
+                let cert = tls
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|list| list.first())
+                    .context("缺少主机证书")?;
+                let pin = fingerprint(cert);
+                self.link(tls, hello, address, pet, pin).await
             }
             .await;
             if let Err(error) = result {
@@ -974,6 +996,7 @@ impl Session {
         hello: PeerHello,
         address: SocketAddr,
         pet: bool,
+        peer_pin: String,
     ) -> Result<()> {
         let PeerHello {
             name,
@@ -1035,6 +1058,7 @@ impl Session {
             links.insert(
                 name.clone(),
                 Link {
+                    peer_pin,
                     pet,
                     effects,
                     address,
