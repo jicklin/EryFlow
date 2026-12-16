@@ -19,8 +19,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod canvas;
 #[cfg(windows)]
 mod windows_modifiers;
+use canvas::Canvas;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum KeyboardLayout {
@@ -44,6 +46,14 @@ impl KeyboardLayout {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ViewMode {
+    #[default]
+    Fit,
+    ActualSize,
+    EdgePan,
+}
+
 #[derive(Default)]
 pub struct Viewer {
     token: Option<RemoteToken>,
@@ -65,8 +75,9 @@ pub struct Viewer {
     fullscreen_monitor: Option<Rect>,
     resolution_error: Option<String>,
     read_only: bool,
-    actual_size: bool,
+    view_mode: ViewMode,
     pan: egui::Vec2,
+    canvas: Canvas,
     traffic: Traffic,
 }
 
@@ -223,14 +234,6 @@ impl Viewer {
                                 .floating_toolbar
                                 .is_some_and(|rect| rect.expand(5.0).contains(pos))
                     });
-                if fullscreen
-                    && !self.resolution_chosen
-                    && resolution == Some(RemoteResolution::Balanced)
-                    && screen.height() * ctx.pixels_per_point() > 900.0
-                {
-                    resolution = Some(RemoteResolution::Sharp);
-                    self.resolution_chosen = true;
-                }
                 let mut toolbar = |ui: &mut egui::Ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.add(
@@ -281,13 +284,16 @@ impl Viewer {
                         if ui.button("发送文件…").clicked() {
                             file_request = Some(FileRequest::Choose);
                         }
-                        if ui
-                            .selectable_label(self.actual_size, "1:1")
-                            .on_hover_text("按原始像素显示，拖动滚动条浏览")
-                            .clicked()
-                        {
-                            self.actual_size = !self.actual_size;
-                            self.pan = egui::Vec2::ZERO;
+                        for (mode, label, hint) in [
+                            (ViewMode::ActualSize, "1:1", "按原始像素显示，拖动滚动条浏览"),
+                            (ViewMode::EdgePan, "边缘平移", "窗口内靠边平移，Ctrl + 滚轮缩放，按住鼠标中键拖动画布。再次点击恢复适应窗口。"),
+                        ] {
+                            let selected = self.view_mode == mode;
+                            if ui.selectable_label(selected, label).on_hover_text(hint).clicked() {
+                                self.view_mode = if selected { ViewMode::Fit } else { mode };
+                                self.pan = egui::Vec2::ZERO;
+                                self.canvas = Canvas::default();
+                            }
                         }
                         if let Some(resolution) = &mut resolution {
                             let response = egui::ComboBox::from_id_salt("remote-resolution")
@@ -339,8 +345,10 @@ impl Viewer {
                                     "每秒显示的画面更新次数和图像数据量。静止时更新率会下降。",
                                 );
                             }
-                            if self.actual_size {
+                            if self.view_mode == ViewMode::ActualSize {
                                 ui.weak("原始像素");
+                            } else if self.view_mode == ViewMode::EdgePan && !fullscreen {
+                                self.canvas.toolbar(ui);
                             }
                         });
                     }
@@ -376,6 +384,20 @@ impl Viewer {
                 }
                 #[cfg(not(windows))]
                 let _ = maximized;
+                let edge_pan = !fullscreen && self.view_mode == ViewMode::EdgePan;
+                if !edge_pan {
+                    self.canvas.cancel_drag();
+                }
+                let monitor = ctx.input(|input| input.viewport().monitor_size).unwrap_or(screen.size());
+                if (fullscreen || edge_pan)
+                    && !self.resolution_chosen
+                    && resolution == Some(RemoteResolution::Balanced)
+                    && monitor.y * ctx.pixels_per_point() > 900.0
+                {
+                    resolution = Some(RemoteResolution::Sharp);
+                    self.resolution_chosen = true;
+                }
+                let controls_busy = resolution_menu_used || keyboard_menu_used || file_request.is_some();
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE.fill(Color32::BLACK))
                     .show(ctx, |ui| {
@@ -387,8 +409,16 @@ impl Viewer {
                                 .then(|| ui.new_child(egui::UiBuilder::new().max_rect(screen)));
                             #[cfg(windows)]
                             let ui = visible_ui.as_mut().unwrap_or(ui);
-                            let (area, rect) =
-                                desktop_rect(ui, size, self.actual_size, &mut self.pan);
+                            let mut navigation = None;
+                            let (area, rect, panned) = if edge_pan {
+                                let area = ui.available_rect_before_wrap();
+                                navigation = self.canvas.navigation_rect(area, size);
+                                let (rect, moved) = self.canvas.layout(ctx, area, size, monitor, navigation, !controls_busy, !self.buttons.is_empty());
+                                (area, rect, moved)
+                            } else {
+                                let (area, rect) = desktop_rect(ui, size, self.view_mode == ViewMode::ActualSize, &mut self.pan);
+                                (area, rect, false)
+                            };
                             let painter = ui.painter().with_clip_rect(area);
                             painter.image(
                                 texture_id,
@@ -396,14 +426,10 @@ impl Viewer {
                                 Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
                                 Color32::WHITE,
                             );
-                            if resolution_menu_used
-                                || keyboard_menu_used
-                                || self.read_only
-                                || file_request.is_some()
-                            {
+                            if controls_busy || self.read_only {
                                 self.release(&mut events);
                             } else {
-                                self.collect_input(ctx, rect, area, &mut events);
+                                self.collect_input(ctx, rect, area, panned, &mut events);
                             }
                             let local_cursor_in_frame = ctx.input(|input| {
                                 input.pointer.hover_pos().is_some_and(|pos| {
@@ -418,8 +444,11 @@ impl Viewer {
                                 if !local_cursor_in_frame && let Some(cursor) = status.cursor {
                                     paint_cursor(&painter, rect, cursor);
                                 }
-                            } else if local_cursor_in_frame {
+                            } else if local_cursor_in_frame && !self.canvas.local_pointer {
                                 ctx.set_cursor_icon(egui::CursorIcon::None);
+                            }
+                            if let Some(map) = navigation {
+                                canvas::paint_navigation(&painter, texture_id, map, area, rect);
                             }
                         } else {
                             ui.centered_and_justified(|ui| ui.label("正在等待对方的共享画面"));
@@ -495,6 +524,7 @@ impl Viewer {
         ctx: &egui::Context,
         rect: Rect,
         area: Rect,
+        panned: bool,
         out: &mut Vec<RemoteInput>,
     ) {
         let visible = area.intersect(rect);
@@ -603,9 +633,63 @@ impl Viewer {
             }
             if self.input_enabled {
                 self.send_modifiers(input.modifiers, out);
+                if panned && let Some(pos) = pointer.filter(|pos| on_desktop(*pos)) {
+                    let target = screen_point(pos);
+                    if !matches!(out.last(), Some(RemoteInput::Move(last)) if *last == target) {
+                        out.push(RemoteInput::Move(target));
+                    }
+                }
             }
         });
     }
+}
+
+fn edge_pan_rect(
+    ctx: &egui::Context,
+    area: Rect,
+    size: egui::Vec2,
+    pan: &mut egui::Vec2,
+    enabled: bool,
+) -> (Rect, bool) {
+    let density = ctx.pixels_per_point();
+    let available = (area.size() * density).round();
+    let limit = (size - available).max(egui::Vec2::ZERO) * 0.5;
+    let previous = pan.clamp(-limit, limit);
+    let delta = ctx.input(|input| {
+        let pointer = input.pointer.hover_pos().filter(|pos| area.contains(*pos));
+        let Some(pos) = pointer else {
+            return egui::Vec2::ZERO;
+        };
+        if !enabled
+            || !input.focused
+            || input.viewport().minimized == Some(true)
+            || input.pointer.any_pressed()
+            || input.pointer.any_released()
+        {
+            return egui::Vec2::ZERO;
+        }
+        let speed = |distance: f32, length: f32| {
+            let band = (length * 0.2).min(32.0);
+            let pressure = (1.0 - distance / band).clamp(0.0, 1.0);
+            pressure * pressure
+        };
+        let direction = vec2(
+            speed(area.right() - pos.x, area.width()) - speed(pos.x - area.left(), area.width()),
+            speed(area.bottom() - pos.y, area.height()) - speed(pos.y - area.top(), area.height()),
+        );
+        direction * (size.max_elem() * 0.75 * input.stable_dt.min(0.05))
+    });
+    *pan = (previous + delta).clamp(-limit, limit);
+    if *pan != previous {
+        ctx.request_repaint_of(ViewportId::ROOT);
+    }
+    let offset = (limit + *pan).round();
+    let origin = (area.min.to_vec2() * density).round() - offset;
+    let moved = (limit + previous).round() != offset;
+    (
+        Rect::from_min_size((origin / density).to_pos2(), size / density),
+        moved,
+    )
 }
 
 fn desktop_rect(
@@ -750,6 +834,76 @@ fn resize_grip(ctx: &egui::Context, enabled: bool) -> bool {
 mod window_tests {
     use super::*;
 
+    #[test]
+    fn edge_pan_tracks_a_stationary_pointer_until_the_last_desktop_pixel() {
+        let ctx = egui::Context::default();
+        let monitor = vec2(1920.0, 1080.0);
+        let area = Rect::from_min_size(pos2(0.0, 60.0), vec2(800.0, 450.0));
+        let corner = area.max - vec2(1.0, 1.0);
+        let mut viewer = Viewer {
+            input_enabled: true,
+            ..Default::default()
+        };
+        for frame in 0..90 {
+            let mut input = egui::RawInput {
+                focused: true,
+                ..Default::default()
+            };
+            if frame == 0 {
+                input.events.push(Event::PointerMoved(corner));
+            }
+            let _ = ctx.run(input, |ctx| {
+                let (rect, moved) = viewer.canvas.layout(ctx, area, vec2(1600.0, 900.0), monitor, None, true, false);
+                assert_eq!(rect.size(), monitor);
+                assert!(rect.contains_rect(area));
+                let mut events = Vec::new();
+                viewer.collect_input(ctx, rect, area, moved, &mut events);
+                if frame == 1 {
+                    assert!(moved);
+                    assert!(matches!(events.as_slice(), [RemoteInput::Move(pos)] if *pos == point(rect, corner, 1.0)));
+                }
+                if frame == 89 {
+                    assert!(!moved);
+                    assert!(events.is_empty());
+                    assert_eq!(point(rect, corner, 1.0), [u16::MAX; 2]);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn edge_pan_keeps_fullscreen_scale_and_stops_outside_the_edge_band() {
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput {
+            focused: true,
+            events: vec![Event::PointerMoved(pos2(200.0, 150.0))],
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.5);
+        let _ = ctx.run(input, |ctx| {
+            let mut canvas = Canvas::default();
+            for size in [vec2(400.0, 300.0), vec2(960.0, 600.0)] {
+                let area = Rect::from_min_size(Pos2::ZERO, size);
+                let (rect, moved) = canvas.layout(
+                    ctx,
+                    area,
+                    vec2(1920.0, 1080.0),
+                    vec2(1280.0, 720.0),
+                    None,
+                    true,
+                    false,
+                );
+                assert!(!moved);
+                assert_eq!(rect.size(), vec2(1280.0, 720.0));
+                assert_eq!(rect.center(), area.center());
+            }
+        });
+    }
+
     #[cfg(windows)]
     #[test]
     fn fullscreen_padding_avoids_neighboring_monitors() {
@@ -847,7 +1001,7 @@ mod window_tests {
             },
             |ctx| {
                 let mut events = Vec::new();
-                viewer.collect_input(ctx, desktop, desktop, &mut events);
+                viewer.collect_input(ctx, desktop, desktop, false, &mut events);
                 assert!(matches!(
                     events.as_slice(),
                     [
