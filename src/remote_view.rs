@@ -61,6 +61,8 @@ pub struct Viewer {
     resolution_popup_open: bool,
     resolution_chosen: bool,
     floating_toolbar: Option<Rect>,
+    #[cfg(windows)]
+    fullscreen_monitor: Option<Rect>,
     resolution_error: Option<String>,
     read_only: bool,
     actual_size: bool,
@@ -148,7 +150,11 @@ impl Viewer {
                     };
                     texture.set_partial(origin, color, egui::TextureOptions::LINEAR);
                 } else if let Some(texture) = &mut self.texture {
-                    texture.set(color, egui::TextureOptions::LINEAR);
+                    if texture.size() == color.size {
+                        texture.set_partial([0, 0], color, egui::TextureOptions::LINEAR);
+                    } else {
+                        texture.set(color, egui::TextureOptions::LINEAR);
+                    }
                 } else {
                     self.texture = Some(ctx.load_texture(
                         "remote-control",
@@ -200,6 +206,13 @@ impl Viewer {
                     )
                 });
                 let screen = ctx.screen_rect();
+                #[cfg(windows)]
+                let screen = if fullscreen {
+                    fullscreen_area(ctx, screen, &mut self.fullscreen_monitor)
+                } else {
+                    self.fullscreen_monitor = None;
+                    screen
+                };
                 let pointer = ctx.input(|input| input.pointer.hover_pos());
                 let reveal = Rect::from_center_size(screen.center_top(), vec2(180.0, 14.0));
                 let show_toolbar = self.resolution_popup_open
@@ -369,6 +382,11 @@ impl Viewer {
                         if let Some(texture) = &self.texture {
                             let size = texture.size_vec2();
                             let texture_id = texture.id();
+                            #[cfg(windows)]
+                            let mut visible_ui = fullscreen
+                                .then(|| ui.new_child(egui::UiBuilder::new().max_rect(screen)));
+                            #[cfg(windows)]
+                            let ui = visible_ui.as_mut().unwrap_or(ui);
                             let (area, rect) =
                                 desktop_rect(ui, size, self.actual_size, &mut self.pan);
                             let painter = ui.painter().with_clip_rect(area);
@@ -643,6 +661,59 @@ fn viewer_window(peer: &str, opening: bool) -> ViewportBuilder {
 }
 
 #[cfg(windows)]
+fn fullscreen_area(ctx: &egui::Context, screen: Rect, adjusted: &mut Option<Rect>) -> Rect {
+    let Some((window, monitor)) = ctx.input(|input| {
+        let viewport = input.viewport();
+        Some((viewport.inner_rect?, viewport.monitor_size?))
+    }) else {
+        return screen;
+    };
+    let density = ctx.pixels_per_point();
+    let size = (monitor * density).round();
+    let bounds = Rect::from_min_size((window.min * density).round(), size);
+    let extra = (screen.size() * density).round() - size;
+    if extra == egui::Vec2::ZERO && *adjusted != Some(bounds) {
+        *adjusted = Some(bounds);
+        if let Some(padded) = padded_surface(bounds, intersects_monitor) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(padded / density));
+        }
+    }
+    if extra == vec2(0.0, 1.0) || extra == vec2(1.0, 0.0) {
+        Rect::from_min_size(screen.min, monitor)
+    } else {
+        screen
+    }
+}
+
+#[cfg(windows)]
+fn padded_surface(bounds: Rect, occupied: impl Fn(Rect) -> bool) -> Option<egui::Vec2> {
+    let bottom = Rect::from_min_size(bounds.left_bottom(), vec2(bounds.width(), 1.0));
+    let right = Rect::from_min_size(bounds.right_top(), vec2(1.0, bounds.height()));
+    if !occupied(bottom) {
+        Some(bounds.size() + vec2(0.0, 1.0))
+    } else if !occupied(right) {
+        Some(bounds.size() + vec2(1.0, 0.0))
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn intersects_monitor(strip: Rect) -> bool {
+    use windows_sys::Win32::{
+        Foundation::RECT,
+        Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect},
+    };
+    let rect = RECT {
+        left: strip.left() as i32,
+        top: strip.top() as i32,
+        right: strip.right() as i32,
+        bottom: strip.bottom() as i32,
+    };
+    !unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) }.is_null()
+}
+
+#[cfg(windows)]
 fn resize_grip(ctx: &egui::Context, enabled: bool) -> bool {
     egui::TopBottomPanel::bottom("remote-resize-grip")
         .exact_height(14.0)
@@ -678,6 +749,71 @@ fn resize_grip(ctx: &egui::Context, enabled: bool) -> bool {
 #[cfg(test)]
 mod window_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn fullscreen_padding_avoids_neighboring_monitors() {
+        let bounds = Rect::from_min_size(pos2(-1920.0, 0.0), vec2(1920.0, 1080.0));
+        assert_eq!(
+            padded_surface(bounds, |_| false),
+            Some(vec2(1920.0, 1081.0))
+        );
+        assert_eq!(
+            padded_surface(bounds, |strip| strip.top() == 1080.0),
+            Some(vec2(1921.0, 1080.0))
+        );
+        assert_eq!(padded_surface(bounds, |_| true), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fullscreen_padding_preserves_pixel_mapping_without_repeated_resize() {
+        let pixels = vec2(1920.0, 1080.0);
+        for density in [1.0, 1.25, 1.5, 2.0] {
+            let ctx = egui::Context::default();
+            let mut adjusted = None;
+            for extra in [
+                egui::Vec2::ZERO,
+                egui::Vec2::ZERO,
+                vec2(0.0, 1.0),
+                vec2(1.0, 0.0),
+            ] {
+                let screen = Rect::from_min_size(Pos2::ZERO, (pixels + extra) / density);
+                let mut input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let viewport = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
+                viewport.inner_rect = Some(screen);
+                viewport.monitor_size = Some(pixels / density);
+                viewport.native_pixels_per_point = Some(density);
+                let first = adjusted.is_none();
+                let output = ctx.run(input, |ctx| {
+                    let area = fullscreen_area(ctx, ctx.screen_rect(), &mut adjusted);
+                    assert_eq!(area.size(), pixels / density);
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let mut visible = ui.new_child(egui::UiBuilder::new().max_rect(area));
+                            let mut pan = egui::Vec2::ZERO;
+                            let (_, desktop) = desktop_rect(&mut visible, pixels, false, &mut pan);
+                            assert_eq!(desktop, area);
+                            let last = (pixels - vec2(1.0, 1.0)) / density;
+                            assert_eq!(point(desktop, last.to_pos2(), density), [u16::MAX; 2]);
+                        });
+                });
+                assert!(adjusted.is_some());
+                if !first {
+                    assert!(
+                        !output.viewport_output[&ViewportId::ROOT]
+                            .commands
+                            .iter()
+                            .any(|command| matches!(command, egui::ViewportCommand::InnerSize(_)))
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn mac_keycaps_send_command_before_undo_and_modified_click() {
