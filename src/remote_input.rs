@@ -37,7 +37,110 @@ pub struct InputState {
     modifiers: u8,
     cursor: (i32, i32),
     #[cfg(target_os = "macos")]
-    click: Option<(MouseButton, (i32, i32), std::time::Instant, i64)>,
+    mouse: MacMouse,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct MacMouse {
+    last_click: Option<(MouseButton, (i32, i32), std::time::Instant, i64)>,
+    sequence: u16,
+    pressed: std::collections::BTreeMap<MouseButton, (u16, i64)>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MacMouse {
+    fn needs_move(&self, previous: (i32, i32), next: (i32, i32)) -> bool {
+        self.pressed.is_empty() || previous != next
+    }
+
+    fn drag_event(&self) -> Option<(MouseButton, (u16, i64))> {
+        self.pressed
+            .first_key_value()
+            .map(|(&button, &click)| (button, click))
+    }
+
+    fn button_event(
+        &mut self,
+        button: MouseButton,
+        down: bool,
+        cursor: (i32, i32),
+        now: std::time::Instant,
+    ) -> Option<(u16, i64)> {
+        if !down {
+            return self.pressed.remove(&button);
+        }
+        let count = self
+            .last_click
+            .filter(|(previous, position, when, _)| {
+                *previous == button
+                    && now.duration_since(*when) <= std::time::Duration::from_millis(500)
+                    && position.0.abs_diff(cursor.0) <= 4
+                    && position.1.abs_diff(cursor.1) <= 4
+            })
+            .map_or(1, |(_, _, _, count)| (count + 1).min(3));
+        self.last_click = Some((button, cursor, now, count));
+        self.sequence = self.sequence.wrapping_add(1).max(1);
+        let click = (self.sequence, count);
+        self.pressed.insert(button, click);
+        Some(click)
+    }
+}
+
+#[cfg(test)]
+mod mac_mouse_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn double_click_pairs_each_release_without_a_stationary_drag() {
+        let mut mouse = MacMouse::default();
+        let bounds = (-1920, 0, 1920, 1080);
+        let start = cursor_position([32768, 32768], bounds);
+        let end = cursor_position([32769, 32769], bounds);
+        let now = Instant::now();
+        for count in 1..=2 {
+            let time = now + Duration::from_millis(150 * count);
+            let down = mouse.button_event(MouseButton::Left, true, start, time);
+            assert_eq!(down, Some((count as u16, count as i64)));
+            assert!(!mouse.needs_move(start, end));
+            assert_eq!(
+                mouse.button_event(MouseButton::Left, false, end, time),
+                down
+            );
+        }
+    }
+
+    #[test]
+    fn drag_preserves_each_pressed_button_and_resets_click_count_after_timeout() {
+        let mut mouse = MacMouse::default();
+        let start = (200, 250);
+        let end = (300, 320);
+        let now = Instant::now();
+        let left = mouse.button_event(MouseButton::Left, true, start, now);
+        assert!(mouse.needs_move(start, end));
+        let right = mouse.button_event(MouseButton::Right, true, end, now);
+        assert_ne!(left, right);
+        assert_eq!(
+            mouse.drag_event(),
+            left.map(|click| (MouseButton::Left, click))
+        );
+        assert_eq!(mouse.button_event(MouseButton::Left, false, end, now), left);
+        assert_eq!(
+            mouse.drag_event(),
+            right.map(|click| (MouseButton::Right, click))
+        );
+        assert_eq!(
+            mouse.button_event(MouseButton::Right, false, end, now),
+            right
+        );
+        assert!(mouse.drag_event().is_none());
+        let later = now + Duration::from_secs(1);
+        assert_eq!(
+            mouse.button_event(MouseButton::Right, true, end, later),
+            Some((3, 1))
+        );
+    }
 }
 
 pub(super) fn cursor_position(
@@ -100,7 +203,12 @@ impl InputState {
 
     fn move_cursor(&mut self, point: ScreenPoint, bounds: (i32, i32, u32, u32)) -> Result<()> {
         ensure!(bounds.2 > 0 && bounds.3 > 0, "显示器不可用");
-        self.cursor = cursor_position(point, bounds);
+        let next = cursor_position(point, bounds);
+        #[cfg(target_os = "macos")]
+        if !self.mouse.needs_move(self.cursor, next) {
+            return Ok(());
+        }
+        self.cursor = next;
         self.post_move()
     }
 
@@ -112,6 +220,10 @@ impl InputState {
             let _ = self.post_key(key, false);
         }
         let _ = self.set_modifiers(0);
+        #[cfg(target_os = "macos")]
+        {
+            self.mouse = MacMouse::default();
+        }
     }
 }
 
@@ -306,7 +418,7 @@ mod platform {
         event_source::{CGEventSource, CGEventSourceStateID},
         geometry::CGPoint,
     };
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     fn source() -> Result<CGEventSource> {
         CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
@@ -331,6 +443,11 @@ mod platform {
         event.set_flags(flags(modifiers));
         event.post(CGEventTapLocation::HID);
         Ok(())
+    }
+
+    fn set_click(event: &CGEvent, (number, count): (u16, i64)) {
+        event.set_integer_value_field(EventField::MOUSE_EVENT_NUMBER, i64::from(number));
+        event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, count);
     }
 
     fn kind(button: MouseButton) -> (Button, Kind, Kind, Kind) {
@@ -362,46 +479,35 @@ mod platform {
         }
 
         pub(super) fn post_move(&self) -> Result<()> {
-            let (button, event) = self
-                .buttons
-                .first()
-                .map(|button| {
-                    let (button, _, _, drag) = kind(*button);
-                    (button, drag)
-                })
-                .unwrap_or((Button::Left, Kind::MouseMoved));
-            post(
-                CGEvent::new_mouse_event(source()?, event, self.point(), button),
-                self.modifiers,
-            )
+            let drag = self.mouse.drag_event();
+            let (button, movement) = match drag {
+                Some((button, _)) => {
+                    let (native, _, _, dragged) = kind(button);
+                    (native, dragged)
+                }
+                None => (Button::Left, Kind::MouseMoved),
+            };
+            let event = CGEvent::new_mouse_event(source()?, movement, self.point(), button);
+            if let (Ok(event), Some((_, click))) = (&event, drag) {
+                set_click(event, click);
+            }
+            post(event, self.modifiers)
         }
 
         pub(super) fn post_button(&mut self, button: MouseButton, down: bool) -> Result<()> {
-            if down {
-                let count = self
-                    .click
-                    .filter(|(previous, (x, y), when, _)| {
-                        *previous == button
-                            && when.elapsed() <= Duration::from_millis(500)
-                            && x.abs_diff(self.cursor.0) <= 4
-                            && y.abs_diff(self.cursor.1) <= 4
-                    })
-                    .map_or(1, |(_, _, _, count)| (count + 1).min(3));
-                self.click = Some((button, self.cursor, Instant::now(), count));
-            }
-            let count = self
-                .click
-                .filter(|(last, _, _, _)| *last == button)
-                .map_or(1, |(_, _, _, count)| count);
-            let (button, press, release, _) = kind(button);
+            let (native_button, press, release, _) = kind(button);
             let event = CGEvent::new_mouse_event(
                 source()?,
                 if down { press } else { release },
                 self.point(),
-                button,
+                native_button,
             );
-            if let Ok(event) = &event {
-                event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, count);
+            if let Ok(event) = &event
+                && let Some((number, count)) =
+                    self.mouse
+                        .button_event(button, down, self.cursor, Instant::now())
+            {
+                set_click(event, (number, count));
             }
             post(event, self.modifiers)
         }

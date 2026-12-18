@@ -1279,6 +1279,19 @@ pub enum ShareAction {
     End,
 }
 
+fn share_window_builder(incoming: bool, macos: bool) -> ViewportBuilder {
+    let view = ViewportBuilder::default()
+        .with_title("EryFlow · 远程桌面")
+        .with_resizable(false)
+        .with_inner_size([470.0, if incoming { 212.0 } else { 132.0 }]);
+    if macos && !incoming {
+        view.with_window_level(WindowLevel::Normal)
+            .with_active(false)
+    } else {
+        view.with_window_level(WindowLevel::AlwaysOnTop)
+    }
+}
+
 pub fn share_window(
     ctx: &egui::Context,
     status: &RemoteStatus,
@@ -1286,11 +1299,7 @@ pub fn share_window(
     permission_error: Option<&str>,
 ) -> Option<ShareAction> {
     let incoming = status.phase == RemotePhase::Incoming;
-    let view = ViewportBuilder::default()
-        .with_title("EryFlow · 远程桌面")
-        .with_window_level(WindowLevel::AlwaysOnTop)
-        .with_resizable(false)
-        .with_inner_size([470.0, if incoming { 212.0 } else { 132.0 }]);
+    let view = share_window_builder(incoming, cfg!(target_os = "macos"));
     ctx.show_viewport_immediate(
         ViewportId::from_hash_of(("remote-control-consent", status.token)),
         view,

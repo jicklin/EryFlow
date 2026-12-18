@@ -3783,8 +3783,28 @@ impl Drop for App {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn refresh_main_surface(ctx: &Gui, frame: &eframe::Frame) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    unsafe extern "C" {
+        fn ery_refresh_main_surface(view: *mut std::ffi::c_void) -> bool;
+    }
+
+    let Ok(window) = frame.window_handle() else {
+        return;
+    };
+    if let RawWindowHandle::AppKit(handle) = window.as_raw()
+        && unsafe { ery_refresh_main_surface(handle.ns_view.as_ptr()) }
+    {
+        ctx.request_repaint();
+    }
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &Gui, frame: &mut eframe::Frame) {
+        #[cfg(target_os = "macos")]
+        refresh_main_surface(ctx, frame);
         let root_visible = !ctx.input(|input| input.viewport().minimized == Some(true));
         #[cfg(any(windows, target_os = "macos"))]
         let mut root_visible = root_visible;

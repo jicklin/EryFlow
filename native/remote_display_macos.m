@@ -1,3 +1,4 @@
+#define GL_SILENCE_DEPRECATION
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <dispatch/dispatch.h>
@@ -159,8 +160,33 @@ bool ery_remote_display_extended(uint32_t display) {
     return CGDisplayIsActive(display) && !CGDisplayIsInMirrorSet(display);
 }
 
+static bool mainSurfaceNeedsRefresh;
+
 void ery_remote_display_close(void *handle) {
     EryRemoteDisplay *session = (__bridge_transfer EryRemoteDisplay *)handle;
     [session.controls orderOut:nil];
     [session.cover orderOut:nil];
+    mainSurfaceNeedsRefresh = true;
+}
+
+bool ery_refresh_main_surface(void *handle) {
+    if (!NSThread.isMainThread || !handle) return false;
+    NSView *view = (__bridge NSView *)handle;
+    NSWindow *window = view.window;
+    if (!window.isVisible || window.isMiniaturized || !window.screen || NSIsEmptyRect(view.bounds)) return false;
+
+    static CGFloat lastScale;
+    CGFloat scale = window.backingScaleFactor;
+    if (lastScale > 0 && lastScale != scale) mainSurfaceNeedsRefresh = true;
+    lastScale = scale;
+    if (!mainSurfaceNeedsRefresh) return false;
+
+    NSOpenGLContext *context = NSOpenGLContext.currentContext;
+    if (context.view != view) return false;
+    [context clearDrawable];
+    [view setWantsBestResolutionOpenGLSurface:YES];
+    [context setView:view];
+    [context update];
+    mainSurfaceNeedsRefresh = false;
+    return true;
 }
